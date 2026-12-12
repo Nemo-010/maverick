@@ -1074,6 +1074,22 @@ pub fn raster_damage(previous: &Raster, current: &Raster) -> Vec<(i32, i32, u16,
         let end = start + width * 4;
         let old = &previous.data[start..end];
         let new = &current.data[start..end];
+        // Most rows of a chrome surface are byte-identical between frames (a
+        // clock tick changes a glyph, a hover changes one pill). Comparing a
+        // row with `memcmp` is vectorised and an order of magnitude cheaper
+        // than the per-pixel loop below, which then runs only for rows that
+        // actually changed.
+        if old == new {
+            if let Some(run) = open.take() {
+                out.push((
+                    run.0 as i32,
+                    run.1 as i32,
+                    (run.2 - run.0 + 1) as u16,
+                    (run.3 - run.1 + 1) as u16,
+                ));
+            }
+            continue;
+        }
         let mut first = None;
         let mut last = 0usize;
         for x in 0..width {

@@ -166,6 +166,11 @@ pub struct X11 {
     /// The first SHM upload is checked for a protocol error; later ones are
     /// fire-and-forget so a normal frame does not wait for a round trip.
     shm_verified: Cell<bool>,
+    /// One GC per destination depth, created on first use and kept for the
+    /// life of the connection. A GC is only valid for drawables of its own
+    /// depth, and creating plus freeing one per damage rectangle used to cost
+    /// two extra requests for every upload.
+    gcs: RefCell<HashMap<u8, u32>>,
     uploads: Cell<u64>,
     uploaded_pixels: Cell<u64>,
 }
@@ -273,6 +278,7 @@ impl X11 {
             shm_inflight: RefCell::new(HashSet::new()),
             shm_failed: Cell::new(false),
             shm_verified: Cell::new(false),
+            gcs: RefCell::new(HashMap::new()),
             uploads: Cell::new(0),
             uploaded_pixels: Cell::new(0),
         })
@@ -534,13 +540,25 @@ impl X11 {
         }
         let index = {
             let mut pool = self.shm.borrow_mut();
-            match pool.iter().position(|segment| segment.fits(width, height)) {
-                Some(index) => {
-                    // Move the reused segment to the back: the pool evicts from
-                    // the front, so the least recently used one goes first.
-                    let segment = pool.remove(index);
-                    pool.push(segment);
-                    pool.len() - 1
+            // Prefer a segment of the right size that the server has already
+            // read. Only when every candidate is still in flight is a
+            // synchronisation needed, which turns the common case (two
+            // same-sized strips in one pulse frame, two equal damage
+            // rectangles) from a blocking round trip into a pool search.
+            let idle = pool.iter().position(|segment| {
+                segment.fits(width, height) && !self.shm_inflight.borrow().contains(&segment.id)
+            });
+            let index = match idle {
+                Some(index) => index,
+                None if pool.iter().any(|segment| segment.fits(width, height)) => {
+                    // Reusing a segment the server may still be reading would
+                    // let the new pixels overwrite the old image, which shows
+                    // up as duplicated or missing rows during scrolling.
+                    self.sync();
+                    self.shm_inflight.borrow_mut().clear();
+                    pool.iter()
+                        .position(|segment| segment.fits(width, height))
+                        .unwrap_or(0)
                 }
                 None => {
                     let Some(segment) = ShmSegment::new(&self.conn, width, height) else {
@@ -554,33 +572,33 @@ impl X11 {
                     pool.push(segment);
                     pool.len() - 1
                 }
-            }
+            };
+            let segment = pool.remove(index);
+            pool.push(segment);
+            pool.len() - 1
         };
         let segment_id = self.shm.borrow()[index].id;
         let checked = !self.shm_verified.get();
-        if !checked && self.shm_inflight.borrow().contains(&segment_id) {
-            // A previous rectangle of this size may still be waiting in the
-            // server. Reusing the segment before that request is processed
-            // would let the new pixels overwrite the old image, which shows up
-            // as duplicated or missing rows during scrolling.
-            self.sync();
-            self.shm_inflight.borrow_mut().clear();
-        }
-        let gc = self.conn.generate_id()?;
-        self.conn
-            .create_gc(gc, drawable, &xproto::CreateGCAux::new())?;
+        let gc = self.gc_for(depth, drawable)?;
         let result = {
             let mut pool = self.shm.borrow_mut();
             let segment = &mut pool[index];
             let bytes = segment.bytes();
-            for y in 0..usize::from(height) {
-                for x in 0..usize::from(width) {
-                    let at = (y * usize::from(width) + x) * 4;
-                    let to = at;
-                    bytes[to] = pixels[at + 2];
-                    bytes[to + 1] = pixels[at + 1];
-                    bytes[to + 2] = pixels[at];
-                    bytes[to + 3] = pixels[at + 3];
+            let row_bytes = usize::from(width) * 4;
+            for (to_row, from_row) in bytes[..expected]
+                .chunks_exact_mut(row_bytes)
+                .zip(pixels[..expected].chunks_exact(row_bytes))
+            {
+                for (to, from) in to_row
+                    .chunks_exact_mut(4)
+                    .zip(from_row.chunks_exact(4))
+                {
+                    // RGBA to the server's BGRA order. One four-byte store
+                    // per pixel with no index arithmetic per component.
+                    to[0] = from[2];
+                    to[1] = from[1];
+                    to[2] = from[0];
+                    to[3] = from[3];
                 }
             }
             let sent = self.conn.shm_put_image(
@@ -608,7 +626,6 @@ impl X11 {
                 Err(err) => Err(err.to_string()),
             }
         };
-        let _ = self.conn.free_gc(gc);
         match result {
             Ok(()) => {
                 self.shm_verified.set(true);
@@ -622,6 +639,21 @@ impl X11 {
                 Ok(false)
             }
         }
+    }
+
+    /// A GC valid for drawables of `depth`, created once and reused.
+    ///
+    /// `CreateGC` needs a drawable only to take its root and depth from, which
+    /// is why the first destination of a given depth becomes the template.
+    fn gc_for(&self, depth: u8, drawable: u32) -> Result<u32> {
+        if let Some(gc) = self.gcs.borrow().get(&depth) {
+            return Ok(*gc);
+        }
+        let gc = self.conn.generate_id()?;
+        self.conn
+            .create_gc(gc, drawable, &xproto::CreateGCAux::new())?;
+        self.gcs.borrow_mut().insert(depth, gc);
+        Ok(gc)
     }
 
     /// Cumulative image-upload counters, for `MAVERICK_FRAME_STATS` and the
@@ -639,9 +671,7 @@ impl X11 {
         height: u16,
         pixels: &[u8],
     ) -> Result<()> {
-        let gc = self.conn.generate_id()?;
-        self.conn
-            .create_gc(gc, drawable, &xproto::CreateGCAux::new())?;
+        let gc = self.gc_for(depth, drawable)?;
 
         let width = usize::from(width);
         let height = usize::from(height);
@@ -673,14 +703,15 @@ impl X11 {
             let mut row = 0;
             while row < height {
                 let chunk_rows = (height - row).min(rows);
-                let mut data = Vec::with_capacity(cols * chunk_rows * 4);
-                for y in row..row + chunk_rows {
-                    for x in col..col + cols {
-                        let at = (y * width + x) * 4;
-                        data.push(pixels[at + 2]);
-                        data.push(pixels[at + 1]);
-                        data.push(pixels[at]);
-                        data.push(pixels[at + 3]);
+                let mut data = vec![0u8; cols * chunk_rows * 4];
+                for (row_index, out_row) in data.chunks_exact_mut(cols * 4).enumerate() {
+                    let source_row = (row + row_index) * width;
+                    let source = &pixels[(source_row + col) * 4..(source_row + col + cols) * 4];
+                    for (to, from) in out_row.chunks_exact_mut(4).zip(source.chunks_exact(4)) {
+                        to[0] = from[2];
+                        to[1] = from[1];
+                        to[2] = from[0];
+                        to[3] = from[3];
                     }
                 }
 
@@ -701,7 +732,6 @@ impl X11 {
             col += cols;
         }
 
-        self.conn.free_gc(gc)?;
         Ok(())
     }
 
