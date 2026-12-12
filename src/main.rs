@@ -11,6 +11,7 @@ mod bar;
 mod caffeine;
 mod client;
 mod config;
+mod damage;
 mod decor;
 mod desktop;
 mod dock;

@@ -52,6 +52,23 @@ fail() {
     exit 1
 }
 
+# True when the bar window contains at least one non-zero pixel. An X server
+# does not keep the contents of an obscured window, so a bar whose damage
+# baseline is stale can be on screen but entirely black. xwd writes a
+# big-endian header of `header_size` bytes followed by `ncolors` 12-byte colour
+# entries; everything after that is pixel data.
+bar_has_pixels() {
+    bar_id=$(xwininfo -root -tree 2>/dev/null | awk '/"maverick bar"/ {print $1; exit}')
+    [ -n "$bar_id" ] || return 1
+    xwd -id "$bar_id" -silent -out "$WORK/bar.xwd" 2>/dev/null || return 1
+    hdr=$(od -An -tu1 -N4 "$WORK/bar.xwd" | awk '{print $1*16777216+$2*65536+$3*256+$4}')
+    colors=$(od -An -tu1 -j76 -N4 "$WORK/bar.xwd" | awk '{print $1*16777216+$2*65536+$3*256+$4}')
+    [ -n "$hdr" ] && [ -n "$colors" ] || return 1
+    tail -c +"$((hdr + colors * 12 + 1))" "$WORK/bar.xwd" \
+        | od -An -tu1 \
+        | awk '{ for (i = 1; i <= NF; i++) if ($i != 0) { found = 1; exit } } END { exit !found }'
+}
+
 echo "== starting Xvfb ${SCREEN} on ${DISPLAY_NUM}"
 Xvfb "$DISPLAY_NUM" -screen 0 "$SCREEN" -nolisten tcp &
 XVFB_PID=$!
@@ -104,6 +121,12 @@ tree=$(xwininfo -root -tree 2>/dev/null)
 echo "$tree" | grep -q "maverick bar" || fail "the bar window is not on screen"
 echo "$tree" | grep -q "maverick dock" || fail "the dock window is not on screen"
 echo "   bar and dock are mapped"
+
+# --- the bar actually has pixels -------------------------------------------
+# Worth checking: the window can exist and be mapped while showing only the
+# black background fill it got on map.
+bar_has_pixels || fail "the bar window exists but is entirely black"
+echo "   bar has painted pixels"
 
 # --- the work area is smaller than the screen -------------------------------
 # The bar and the dock reserve vertical space; if the work area equals the
@@ -228,6 +251,24 @@ echo "   outputs=$output_count bars=$bar_count docks=$dock_count"
 # --- it survives -----------------------------------------------------------
 sleep 0.5
 kill -0 "$MAVERICK_PID" 2>/dev/null || fail "maverick died while managing a client"
+
+# --- upload fallback -------------------------------------------------------
+# MIT-SHM is an optimisation, not a requirement. Restart with it disabled and
+# check the same pixels, so the PutImage path used on servers without SHM is
+# exercised by CI instead of only compiling.
+echo "== restarting with SHM disabled"
+kill "$MAVERICK_PID" 2>/dev/null || true
+wait "$MAVERICK_PID" 2>/dev/null || true
+xprop -root -remove _NET_SUPPORTING_WM_CHECK 2>/dev/null || true
+MAVERICK_NO_SHM=1 ./target/release/maverick --log maverick=warn >>"$LOG" 2>&1 &
+MAVERICK_PID=$!
+for _ in $(seq 1 100); do
+    xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q '0x' && break
+    kill -0 "$MAVERICK_PID" 2>/dev/null || fail "maverick exited with SHM disabled"
+    sleep 0.05
+done
+bar_has_pixels || fail "the bar is blank with SHM disabled"
+echo "   bar paints through the PutImage fallback"
 
 echo
 echo "all checks passed"

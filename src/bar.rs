@@ -24,6 +24,7 @@ use x11rb::protocol::xproto::{
 };
 
 use crate::config::{Config, DockPosition, LayoutMode};
+use crate::damage::upload_raster_diff;
 use crate::decor::blit;
 use crate::text::TextEngine;
 use crate::theme::{Raster, Theme};
@@ -182,7 +183,10 @@ pub struct Bar {
     /// acting on.
     popup_source: Option<PopupSource>,
     dock_context: Option<DockContext>,
-    last_paint: Option<SystemTime>,
+    last_canvas: Option<Raster>,
+    /// Buffer reused for the next bar render. Swapped with `last_canvas` after
+    /// each upload so a hovering pointer does not allocate a full bar per event.
+    scratch: Option<Raster>,
     click_flash: Option<ClickFlash>,
     /// Rounded hover pill beneath the bar item under the pointer, in bar
     /// coordinates. Recomputed on motion so it follows the layout.
@@ -323,7 +327,8 @@ impl Bar {
             popup_pending: None,
             popup_source: None,
             dock_context: None,
-            last_paint: None,
+            last_canvas: None,
+            scratch: None,
             click_flash: None,
             hover: None,
             geometry: (0, 0, wm.x11.width, height_px),
@@ -351,6 +356,9 @@ impl Bar {
         self.margin_px = margin.max(0) as u16;
         self.hover = None;
         self.geometry = (x, y, width, height);
+        // Moving or resizing a window discards the pixels we uploaded before
+        // the change; the next paint must upload the whole surface.
+        self.last_canvas = None;
 
         wm.x11.conn.configure_window(
             self.window,
@@ -945,15 +953,26 @@ impl Bar {
 
     /// Render the open cascade. Called on every bar paint, and after a click
     /// opened another level.
-    fn paint_popup(&self, wm: &mut Wm) -> Result<()> {
-        let Some(popup) = self.popup.as_ref() else {
+    fn paint_popup(&mut self, wm: &mut Wm) -> Result<()> {
+        let Some(popup) = self.popup.as_mut() else {
             return Ok(());
         };
 
-        for (window, width, height, canvas) in popup.render(&mut wm.theme, &wm.text) {
-            wm.x11
-                .put_rgba(window, wm.x11.frame_depth(), width, height, &canvas.data)?;
+        let rendered = popup.render(&mut wm.theme, &wm.text);
+        let mut windows = Vec::with_capacity(rendered.len());
+        for (window, _width, _height, canvas) in rendered {
+            let previous = popup.take_upload(window);
+            upload_raster_diff(
+                &wm.x11,
+                window,
+                wm.x11.frame_depth(),
+                previous.as_ref(),
+                &canvas,
+            )?;
+            popup.store_upload(window, canvas);
+            windows.push(window);
         }
+        popup.retain_uploads(&windows);
 
         Ok(())
     }
@@ -1496,12 +1515,7 @@ impl Bar {
             }
         }
 
-        let stale = self
-            .last_paint
-            .map(|last| now.duration_since(last).unwrap_or_default() > Duration::from_secs(30))
-            .unwrap_or(true);
-
-        if dirty || stale {
+        if dirty {
             self.paint(wm)?;
         }
 
@@ -1935,12 +1949,36 @@ impl Bar {
     /// all three surfaces on every one made the drag lag.
     pub fn expose(&mut self, wm: &mut Wm, window: Window) -> Result<bool> {
         if window == self.window {
+            // X does not keep the contents of an obscured window, so an
+            // Expose means the pixels we last uploaded may be gone. Drop the
+            // damage baseline and repaint the whole surface.
+            self.last_canvas = None;
             self.paint_bar(wm)?;
             wm.x11.flush();
             return Ok(true);
         }
         if self.menu.as_ref().is_some_and(|menu| menu.window == window) {
-            self.paint_menu(wm)?;
+            let mut repaint = false;
+            if let Some(menu) = self.menu.as_mut() {
+                match menu.last_uploaded.as_ref() {
+                    Some(raster) => {
+                        wm.x11.put_rgba(
+                            menu.window,
+                            wm.x11.frame_depth(),
+                            raster.width,
+                            raster.height,
+                            &raster.data,
+                        )?;
+                    }
+                    None => {
+                        menu.dirty = true;
+                        repaint = true;
+                    }
+                }
+            }
+            if repaint {
+                self.paint_menu(wm)?;
+            }
             wm.x11.flush();
             return Ok(true);
         }
@@ -1949,6 +1987,9 @@ impl Bar {
             .as_ref()
             .is_some_and(|popup| popup.contains(window))
         {
+            if let Some(popup) = self.popup.as_mut() {
+                popup.invalidate(window);
+            }
             self.paint_popup(wm)?;
             wm.x11.flush();
             return Ok(true);
@@ -1958,7 +1999,27 @@ impl Bar {
             .as_ref()
             .is_some_and(|calendar| calendar.contains(window))
         {
-            self.paint_calendar(wm)?;
+            let mut repaint = false;
+            if let Some(calendar) = self.calendar.as_mut() {
+                match calendar.last_uploaded.as_ref() {
+                    Some(raster) => {
+                        wm.x11.put_rgba(
+                            calendar.window,
+                            wm.x11.frame_depth(),
+                            raster.width,
+                            raster.height,
+                            &raster.data,
+                        )?;
+                    }
+                    None => {
+                        calendar.dirty = true;
+                        repaint = true;
+                    }
+                }
+            }
+            if repaint {
+                self.paint_calendar(wm)?;
+            }
             wm.x11.flush();
             return Ok(true);
         }
@@ -2036,19 +2097,24 @@ impl Bar {
             return Ok(());
         }
 
-        let mut canvas = Raster::new(width, height);
-        if let Some(background) = wm.theme.image("bar", width, height) {
-            blit(&mut canvas, &background, 0, 0, wm.theme.background_opacity);
+        let mut canvas = match self.scratch.take() {
+            Some(mut scratch) if scratch.width == width && scratch.height == height => {
+                scratch.data.fill(0);
+                scratch
+            }
+            _ => Raster::new(width, height),
+        };
+        let background_opacity = wm.theme.background_opacity;
+        if let Some(background) = wm.theme.image_ref("bar", width, height) {
+            blit(&mut canvas, background, 0, 0, background_opacity);
         }
 
         if let Some((x, y, width, height)) = self.hover {
-            if let Some(image) = wm
-                .theme
-                .has_asset("hover")
-                .then(|| wm.theme.image("hover", width, height))
-                .flatten()
-            {
-                blit(&mut canvas, &image, x, y, 1.0);
+            let hover_asset = wm.theme.has_asset("hover");
+            if hover_asset {
+                if let Some(image) = wm.theme.image_ref("hover", width, height) {
+                    blit(&mut canvas, image, x, y, 1.0);
+                }
             } else {
                 fill_rounded_rect(
                     &mut canvas,
@@ -2128,15 +2194,15 @@ impl Bar {
             crate::theme::OmitEdge::None,
         );
 
-        wm.x11.put_rgba(
+        upload_raster_diff(
+            &wm.x11,
             self.window,
             wm.x11.frame_depth(),
-            width,
-            height,
-            &canvas.data,
+            self.last_canvas.as_ref(),
+            &canvas,
         )?;
+        self.scratch = self.last_canvas.replace(canvas);
 
-        self.last_paint = Some(SystemTime::now());
         Ok(())
     }
 
@@ -2145,16 +2211,20 @@ impl Bar {
             return Ok(());
         };
 
-        let menu_window = menu.window;
-        let (_, _, menu_width, menu_height) = menu.geometry;
-        let menu_canvas = menu.render(&mut wm.theme, &wm.text);
-        wm.x11.put_rgba(
-            menu_window,
+        if !menu.dirty && menu.last_uploaded.is_some() {
+            return Ok(());
+        }
+        let previous = menu.last_uploaded.take();
+        let canvas = menu.draw(&mut wm.theme, &wm.text);
+        upload_raster_diff(
+            &wm.x11,
+            menu.window,
             wm.x11.frame_depth(),
-            menu_width,
-            menu_height,
-            &menu_canvas.data,
+            previous.as_ref(),
+            &canvas,
         )?;
+        menu.last_uploaded = Some(canvas);
+        menu.dirty = false;
         Ok(())
     }
 
@@ -2163,11 +2233,20 @@ impl Bar {
             return Ok(());
         };
 
-        let window = calendar.window;
-        let (_, _, width, height) = calendar.geometry;
-        let canvas = calendar.render(&mut wm.theme, &wm.text);
-        wm.x11
-            .put_rgba(window, wm.x11.frame_depth(), width, height, &canvas.data)?;
+        if !calendar.dirty && calendar.last_uploaded.is_some() {
+            return Ok(());
+        }
+        let previous = calendar.last_uploaded.take();
+        let canvas = calendar.draw(&mut wm.theme, &wm.text);
+        upload_raster_diff(
+            &wm.x11,
+            calendar.window,
+            wm.x11.frame_depth(),
+            previous.as_ref(),
+            &canvas,
+        )?;
+        calendar.last_uploaded = Some(canvas);
+        calendar.dirty = false;
         Ok(())
     }
 
@@ -3853,7 +3932,7 @@ struct Calendar {
     radius: u16,
     hover_button: Option<usize>,
     flash: Option<(i32, i32, Instant)>,
-    canvas: Option<Raster>,
+    last_uploaded: Option<Raster>,
     dirty: bool,
 }
 
@@ -3912,7 +3991,7 @@ impl Calendar {
             radius,
             hover_button: None,
             flash: None,
-            canvas: None,
+            last_uploaded: None,
             dirty: true,
         })
     }
@@ -4013,16 +4092,6 @@ impl Calendar {
         } else {
             self.month += 1;
         }
-    }
-
-    fn render(&mut self, theme: &mut Theme, text: &TextEngine) -> &Raster {
-        if self.dirty || self.canvas.is_none() {
-            self.canvas = Some(self.draw(theme, text));
-            self.dirty = false;
-        }
-        self.canvas
-            .as_ref()
-            .expect("the canvas was just filled when it was missing")
     }
 
     fn draw(&self, theme: &mut Theme, text: &TextEngine) -> Raster {
@@ -4559,8 +4628,9 @@ struct Menu {
     /// Icons are loaded lazily for visible rows and cached for this menu.
     icons: crate::icons::IconCache,
     geometry: (i16, i16, u16, u16),
-    /// Last rendered menu, reused while only an Expose asks for it again.
-    canvas: Option<Raster>,
+    /// Pixels last sent to the server, used as the damage baseline and for a
+    /// cheap Expose re-upload without re-rendering.
+    last_uploaded: Option<Raster>,
     dirty: bool,
     /// Click pulse after a row is activated.
     flash: Option<(i32, i32, Instant)>,
@@ -4638,7 +4708,7 @@ impl Menu {
             show_icons,
             icons: crate::icons::IconCache::new(),
             geometry,
-            canvas: None,
+            last_uploaded: None,
             dirty: true,
             flash: None,
             close_at: None,
@@ -5029,18 +5099,6 @@ impl Menu {
         self.filtered.get(row).copied()
     }
 
-    /// The menu's last render, redrawn only when its state changed.
-    fn render(&mut self, theme: &mut Theme, text: &TextEngine) -> &Raster {
-        if self.dirty || self.canvas.is_none() {
-            let canvas = self.draw(theme, text);
-            self.canvas = Some(canvas);
-            self.dirty = false;
-        }
-        self.canvas
-            .as_ref()
-            .expect("the canvas was just filled when it was missing")
-    }
-
     /// Render the menu into a buffer. The caller uploads it, because the menu
     /// has no connection of its own.
     fn draw(&mut self, theme: &mut Theme, text: &TextEngine) -> Raster {
@@ -5403,7 +5461,7 @@ mod tests {
             radius: 12,
             hover_button: None,
             flash: None,
-            canvas: None,
+            last_uploaded: None,
             dirty: false,
         };
 
@@ -5426,7 +5484,7 @@ mod tests {
             radius: 12,
             hover_button: None,
             flash: None,
-            canvas: None,
+            last_uploaded: None,
             dirty: false,
         };
         let (left, width) = calendar.header_buttons()[2];

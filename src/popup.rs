@@ -90,6 +90,9 @@ pub struct Popup {
     active_level: usize,
     /// Row inside `active_level`, or `None` until a key is pressed.
     selected: Option<usize>,
+    /// Last raster uploaded per level, so a hover only re-uploads the row that
+    /// changed instead of the whole cascade.
+    uploads: std::collections::HashMap<Window, Raster>,
 }
 
 impl Popup {
@@ -137,7 +140,28 @@ impl Popup {
             close_at: None,
             active_level: 0,
             selected,
+            uploads: std::collections::HashMap::new(),
         })
+    }
+
+    /// Forget the uploaded pixels for a window the server exposed; its
+    /// contents may have been discarded while it was covered.
+    pub fn invalidate(&mut self, window: Window) {
+        self.uploads.remove(&window);
+    }
+
+    /// Previous upload for a level, moved out so the caller can replace it
+    /// without cloning the whole raster.
+    pub fn take_upload(&mut self, window: Window) -> Option<Raster> {
+        self.uploads.remove(&window)
+    }
+
+    pub fn store_upload(&mut self, window: Window, raster: Raster) {
+        self.uploads.insert(window, raster);
+    }
+
+    pub fn retain_uploads(&mut self, windows: &[Window]) {
+        self.uploads.retain(|window, _| windows.contains(window));
     }
 
     /// True when the window is one of the cascade's own levels.

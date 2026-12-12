@@ -1,5 +1,7 @@
 //! A managed window: what we know about it, and how it is laid out.
 
+use crate::config::Button;
+use maverick_ui::theme::Raster;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, Window};
 
 use crate::x11::X11;
@@ -92,10 +94,63 @@ impl SizeHints {
     }
 }
 
+/// Inputs that determine the static frame edges. The title strip is not part
+/// of this: hover and click-flash frames change it while the edges stay put.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EdgeKey {
+    pub width: u16,
+    pub height: u16,
+    pub strip: u16,
+    pub side: u16,
+    pub bottom: u16,
+    pub radius: u16,
+    pub scale_bits: u64,
+    pub focused: bool,
+}
+
+/// Inputs that determine the static title strip while a pulse is running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BaseKey {
+    pub width: u16,
+    pub strip: u16,
+    pub strip_height: u16,
+    pub side: u16,
+    pub focused: bool,
+    pub above: bool,
+    pub hover: Option<Button>,
+    pub title_hash: u64,
+    pub font_bits: u32,
+    pub scale_bits: u64,
+    pub show_title: bool,
+    pub buttons_hash: u64,
+    pub radius: u16,
+}
+
+/// Cached decoration state for one frame.
+///
+/// The shape only changes when the frame is resized, while hover and pulse
+/// animations redraw the same window at 60 Hz. Keeping the shape key here lets
+/// those frames skip the Shape request entirely.
+#[derive(Debug, Default, Clone)]
+pub struct DecorCache {
+    /// `(width, height, radius)` the frame window was last shaped for.
+    pub shape: Option<(u16, u16, u16)>,
+    /// Strip pixels last uploaded, used as the damage baseline.
+    pub strip: Option<Raster>,
+    /// Geometry and focus the static edges were last painted for. A frame
+    /// without a pulse can skip them entirely when this matches.
+    pub edge_key: Option<EdgeKey>,
+    /// Static strip contents, kept only while a pulse runs. Recreating the
+    /// title, icons and outline at 60 Hz was the largest part of a pulse.
+    pub base: Option<Raster>,
+    pub base_key: Option<BaseKey>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Client {
     pub window: Window,
     pub frame: Option<Window>,
+    pub decor: DecorCache,
     pub kind: Kind,
     pub title: String,
     pub class: String,
@@ -168,6 +223,7 @@ impl Client {
         Self {
             window,
             frame: None,
+            decor: DecorCache::default(),
             kind,
             title,
             class,

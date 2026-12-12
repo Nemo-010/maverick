@@ -5,10 +5,13 @@
 //! the interned atoms, the per-output scale table, the ARGB visual lookup and
 //! the keysym/keycode map; the policy is in `wm`.
 
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::os::fd::AsRawFd;
 
 use anyhow::{Context, Result, anyhow};
 use x11rb::connection::{Connection, RequestConnection};
+use x11rb::protocol::shm::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     self, AtomEnum, ConnectionExt as _, VisualClass, Window, WindowClass,
 };
@@ -51,6 +54,90 @@ pub struct Keymap {
     pub code_to_syms: HashMap<xproto::Keycode, (u32, u32)>,
 }
 
+/// Keep a few common surface sizes, so alternating between a bar frame and a
+/// menu row does not tear down and re-map a segment on every upload.
+const SHM_POOL: usize = 4;
+/// Below this, a plain PutImage is cheaper than a shared-memory round trip.
+const SHM_MIN_BYTES: usize = 4096;
+
+struct ShmSegment {
+    id: shm::Seg,
+    address: *mut u8,
+    length: usize,
+    width: u16,
+    height: u16,
+}
+
+impl ShmSegment {
+    fn new(connection: &RustConnection, width: u16, height: u16) -> Option<Self> {
+        let length = usize::from(width)
+            .checked_mul(usize::from(height))?
+            .checked_mul(4)?;
+        let id = connection.generate_id().ok()?;
+        let reply = connection
+            .shm_create_segment(id, length as u32, false)
+            .ok()?
+            .reply()
+            .ok()?;
+        let fd = reply.shm_fd;
+        // SAFETY: the descriptor is valid for the mapping we request.
+        let address = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                length,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if address == libc::MAP_FAILED {
+            let _ = connection.shm_detach(id);
+            return None;
+        }
+        tracing::debug!(width, height, "using MIT-SHM for image uploads");
+        Some(Self {
+            id,
+            address: address as *mut u8,
+            length,
+            width,
+            height,
+        })
+    }
+
+    fn fits(&self, width: u16, height: u16) -> bool {
+        self.width == width && self.height == height
+    }
+
+    fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: the mapping is valid for `length` bytes and not aliased
+        // while this mutable borrow is alive.
+        unsafe { std::slice::from_raw_parts_mut(self.address, self.length) }
+    }
+
+    fn destroy(&mut self, connection: &RustConnection) {
+        if !self.address.is_null() {
+            // SAFETY: address and length came from mmap.
+            unsafe {
+                libc::munmap(self.address as *mut libc::c_void, self.length);
+            }
+            self.address = std::ptr::null_mut();
+        }
+        let _ = connection.shm_detach(self.id);
+    }
+}
+
+impl Drop for ShmSegment {
+    fn drop(&mut self) {
+        if !self.address.is_null() {
+            // SAFETY: address and length came from mmap.
+            unsafe {
+                libc::munmap(self.address as *mut libc::c_void, self.length);
+            }
+        }
+    }
+}
+
 pub struct X11 {
     pub conn: RustConnection,
     pub screen_num: usize,
@@ -70,6 +157,17 @@ pub struct X11 {
     pub monitor_dpi: crate::scale::MonitorDpi,
     pub width: u16,
     pub height: u16,
+    shm: RefCell<Vec<ShmSegment>>,
+    /// Segments whose `ShmPutImage` the server may not have read yet. The
+    /// protocol only allows reuse after the request is processed, so a size
+    /// that comes round again while still in flight is synchronised first.
+    shm_inflight: RefCell<HashSet<shm::Seg>>,
+    shm_failed: Cell<bool>,
+    /// The first SHM upload is checked for a protocol error; later ones are
+    /// fire-and-forget so a normal frame does not wait for a round trip.
+    shm_verified: Cell<bool>,
+    uploads: Cell<u64>,
+    uploaded_pixels: Cell<u64>,
 }
 
 /// Core-font cursors used while moving and resizing. `x11rb::NONE` means the
@@ -171,6 +269,12 @@ impl X11 {
             monitor_dpi,
             width,
             height,
+            shm: RefCell::new(Vec::new()),
+            shm_inflight: RefCell::new(HashSet::new()),
+            shm_failed: Cell::new(false),
+            shm_verified: Cell::new(false),
+            uploads: Cell::new(0),
+            uploaded_pixels: Cell::new(0),
         })
     }
 
@@ -194,6 +298,13 @@ impl X11 {
 
     pub fn flush(&self) {
         let _ = self.conn.flush();
+    }
+
+    /// Flush queued requests and wait for the server to process them.
+    fn sync(&self) {
+        if let Ok(cookie) = self.conn.get_input_focus() {
+            let _ = cookie.reply();
+        }
     }
 
     /// Take `SUBSTRUCTURE_REDIRECT` on the root. This one call decides whether
@@ -359,6 +470,167 @@ impl X11 {
     /// uses this to update only the title strip instead of re-uploading a
     /// full-screen frame behind a client that covers it anyway.
     pub fn put_rgba_region(
+        &self,
+        drawable: u32,
+        depth: u8,
+        origin: (i16, i16),
+        width: u16,
+        height: u16,
+        pixels: &[u8],
+    ) -> Result<()> {
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        self.uploads.set(self.uploads.get().saturating_add(1));
+        self.uploaded_pixels.set(
+            self.uploaded_pixels
+                .get()
+                .saturating_add(u64::from(width) * u64::from(height)),
+        );
+        if !self.shm_failed.get() && std::env::var_os("MAVERICK_NO_SHM").is_none() {
+            match self.try_shm(drawable, depth, origin, width, height, pixels) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(%err, "SHM upload failed; using PutImage");
+                    self.shm_failed.set(true);
+                }
+            }
+        }
+        self.put_rgba_region_slow(drawable, depth, origin, width, height, pixels)
+    }
+
+    fn try_shm(
+        &self,
+        drawable: u32,
+        depth: u8,
+        origin: (i16, i16),
+        width: u16,
+        height: u16,
+        pixels: &[u8],
+    ) -> Result<bool> {
+        if self
+            .conn
+            .extension_information(shm::X11_EXTENSION_NAME)?
+            .is_none()
+        {
+            self.shm_failed.set(true);
+            return Ok(false);
+        }
+        let expected = usize::from(width)
+            .checked_mul(usize::from(height))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| anyhow!("image dimensions overflow"))?;
+        if pixels.len() < expected {
+            return Err(anyhow!(
+                "image buffer is {} bytes, expected {expected}",
+                pixels.len()
+            ));
+        }
+        if expected < SHM_MIN_BYTES {
+            // Tiny damage rectangles are cheap enough over the socket, and
+            // allocating a segment for a clock glyph is pure overhead.
+            return Ok(false);
+        }
+        let index = {
+            let mut pool = self.shm.borrow_mut();
+            match pool.iter().position(|segment| segment.fits(width, height)) {
+                Some(index) => {
+                    // Move the reused segment to the back: the pool evicts from
+                    // the front, so the least recently used one goes first.
+                    let segment = pool.remove(index);
+                    pool.push(segment);
+                    pool.len() - 1
+                }
+                None => {
+                    let Some(segment) = ShmSegment::new(&self.conn, width, height) else {
+                        self.shm_failed.set(true);
+                        return Ok(false);
+                    };
+                    if pool.len() >= SHM_POOL {
+                        let mut old = pool.remove(0);
+                        old.destroy(&self.conn);
+                    }
+                    pool.push(segment);
+                    pool.len() - 1
+                }
+            }
+        };
+        let segment_id = self.shm.borrow()[index].id;
+        let checked = !self.shm_verified.get();
+        if !checked && self.shm_inflight.borrow().contains(&segment_id) {
+            // A previous rectangle of this size may still be waiting in the
+            // server. Reusing the segment before that request is processed
+            // would let the new pixels overwrite the old image, which shows up
+            // as duplicated or missing rows during scrolling.
+            self.sync();
+            self.shm_inflight.borrow_mut().clear();
+        }
+        let gc = self.conn.generate_id()?;
+        self.conn
+            .create_gc(gc, drawable, &xproto::CreateGCAux::new())?;
+        let result = {
+            let mut pool = self.shm.borrow_mut();
+            let segment = &mut pool[index];
+            let bytes = segment.bytes();
+            for y in 0..usize::from(height) {
+                for x in 0..usize::from(width) {
+                    let at = (y * usize::from(width) + x) * 4;
+                    let to = at;
+                    bytes[to] = pixels[at + 2];
+                    bytes[to + 1] = pixels[at + 1];
+                    bytes[to + 2] = pixels[at];
+                    bytes[to + 3] = pixels[at + 3];
+                }
+            }
+            let sent = self.conn.shm_put_image(
+                drawable,
+                gc,
+                width,
+                height,
+                0,
+                0,
+                width,
+                height,
+                origin.0,
+                origin.1,
+                depth,
+                xproto::ImageFormat::Z_PIXMAP.into(),
+                false,
+                segment.id,
+                0,
+            );
+            match sent {
+                Ok(cookie) if !self.shm_verified.get() => {
+                    cookie.check().map_err(|err| err.to_string())
+                }
+                Ok(_) => Ok(()),
+                Err(err) => Err(err.to_string()),
+            }
+        };
+        let _ = self.conn.free_gc(gc);
+        match result {
+            Ok(()) => {
+                self.shm_verified.set(true);
+                if !checked {
+                    self.shm_inflight.borrow_mut().insert(segment_id);
+                }
+                Ok(true)
+            }
+            Err(_) => {
+                self.shm_failed.set(true);
+                Ok(false)
+            }
+        }
+    }
+
+    /// Cumulative image-upload counters, for `MAVERICK_FRAME_STATS` and the
+    /// performance notes. Pixels are the area actually sent, before clipping.
+    pub fn upload_stats(&self) -> (u64, u64) {
+        (self.uploads.get(), self.uploaded_pixels.get())
+    }
+
+    fn put_rgba_region_slow(
         &self,
         drawable: u32,
         depth: u8,

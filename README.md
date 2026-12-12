@@ -269,6 +269,7 @@ file in Xephyr. Without a wallpaper source both keep the theme/menu background.
 * [`docs/DESIGN.md`](docs/DESIGN.md) — architecture and the reasoning behind it
 * [`docs/GAPS.md`](docs/GAPS.md) — what is not implemented, and why
 * [`PERFORMANCE.md`](PERFORMANCE.md) — what it costs, measured, and the method
+* [`TESTING.md`](TESTING.md) — how to run the tests and the manual pass, and what to check
 * [`examples/config.toml`](examples/config.toml) — every key, commented
 
 ## What is in the box
@@ -295,7 +296,9 @@ The session test in CI starts Xvfb, runs the WM against it, and asserts that it
 owns the display, maps its surfaces, reserves stride in `_NET_WORKAREA`, and
 reparents a client into a frame with `WM_STATE` and `_NET_FRAME_EXTENTS` set.
 The performance harness is `tests/bench-session.sh`; its methodology and latest
-numbers are in [`PERFORMANCE.md`](PERFORMANCE.md).
+numbers are in [`PERFORMANCE.md`](PERFORMANCE.md). The full testing checklist,
+including the frame-damage and animation checks, is in
+[`TESTING.md`](TESTING.md).
 
 ## Licence
 

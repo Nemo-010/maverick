@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use x11rb::connection::{Connection, RequestConnection};
+use x11rb::protocol::Event;
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xproto::{
     AtomEnum, ChangeWindowAttributesAux, ConfigWindow, ConfigureWindowAux, ConnectionExt as _,
@@ -36,6 +37,27 @@ pub struct Struts {
     pub bottom: u32,
 }
 
+/// Collapse consecutive notifications for the same window. X queues every
+/// pointer sample between two loop iterations; the earlier ones cannot change
+/// the final hover state or the frame position.
+fn coalesce_events(events: &mut Vec<Event>) {
+    let mut out: Vec<Event> = Vec::with_capacity(events.len());
+    for event in events.drain(..) {
+        let duplicate = match (&event, out.last()) {
+            (Event::MotionNotify(next), Some(Event::MotionNotify(prev))) => {
+                next.event == prev.event
+            }
+            (Event::Expose(next), Some(Event::Expose(prev))) => next.window == prev.window,
+            _ => false,
+        };
+        if duplicate {
+            out.pop();
+        }
+        out.push(event);
+    }
+    *events = out;
+}
+
 pub struct Workspace {
     pub mode: LayoutMode,
 }
@@ -50,8 +72,22 @@ struct WindowPulse {
     maximize: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GhostKind {
+    /// The ring after a window is gone. It also covers clients that destroyed
+    /// their own window, which is how CSD applications close themselves.
+    Close,
+    /// A new unframed window: the ring fades by thinning in place.
+    Open,
+    /// An unframed window maximising: the ring moves outward to the edge.
+    Maximize,
+}
+
 struct Ghost {
     window: Window,
+    /// Client this ring belongs to, so a newer pulse for the same window can
+    /// replace the previous one instead of leaving two rings on screen.
+    target: Window,
     started: Instant,
     duration: Duration,
     base_thickness: u16,
@@ -59,6 +95,7 @@ struct Ghost {
     width: u16,
     height: u16,
     radius: u16,
+    kind: GhostKind,
 }
 
 pub struct Wm {
@@ -104,6 +141,9 @@ pub struct Wm {
     deferred_pulses: Vec<(Window, bool)>,
     /// Title-bar button under the pointer.
     decor_hover: Option<(Window, Button)>,
+    /// Last time a decoration was redrawn. Cached strips are dropped after a
+    /// short idle period so a dozen windows do not pin a title raster each.
+    decor_activity: Instant,
     /// Root background, per output and workspace.
     wallpaper: crate::wallpaper::WallpaperState,
     caffeine: crate::caffeine::Caffeine,
@@ -335,6 +375,7 @@ impl Wm {
             ghosts: Vec::new(),
             deferred_pulses: Vec::new(),
             decor_hover: None,
+            decor_activity: Instant::now(),
             wallpaper: crate::wallpaper::WallpaperState::default(),
             caffeine: crate::caffeine::Caffeine::default(),
             arrange_pending: false,
@@ -487,12 +528,28 @@ impl Wm {
         // not input latency; the old fixed 200 ms sleep added up to 200 ms to
         // every key and pointer event.
         const TICK_MS: libc::c_int = 1000;
+        let frame_stats = std::env::var_os("MAVERICK_FRAME_STATS").is_some();
+        let mut last_stats = Instant::now();
 
         loop {
+            // Take one batch, then compress the samples the server queued while
+            // the previous batch was being handled. Only the final pointer
+            // position and one Expose per window can change what is drawn.
+            let mut events = Vec::new();
             while let Some(event) = self.x11.conn.poll_for_event()? {
+                events.push(event);
+            }
+            coalesce_events(&mut events);
+            for event in events {
                 if let Err(err) = self.handle_event(event) {
                     tracing::warn!(%err, "event handling failed");
                 }
+            }
+
+            if frame_stats && last_stats.elapsed() >= Duration::from_secs(1) {
+                last_stats = Instant::now();
+                let (uploads, pixels) = self.x11.upload_stats();
+                tracing::info!(uploads, pixels, "image uploads");
             }
 
             // A client sends one EWMH message per axis, so a single maximise
@@ -548,6 +605,23 @@ impl Wm {
             }
 
             self.update_ghosts();
+
+            // Damage baselines are only useful while a decoration is being
+            // animated or hovered. After a quiet second, release them: a
+            // maximised 4K title strip is close to a megabyte per window.
+            if self.decor_activity.elapsed() >= Duration::from_secs(1)
+                && self.decor_hover.is_none()
+                && self.decor_flash.is_none()
+                && self.window_pulses.is_empty()
+                && self
+                    .clients
+                    .iter()
+                    .any(|client| client.decor.strip.is_some())
+            {
+                for client in &mut self.clients {
+                    client.decor.strip = None;
+                }
+            }
 
             let mut bars = std::mem::take(&mut self.bars);
             for bar in &mut bars {
@@ -1256,6 +1330,39 @@ impl Wm {
 
     fn start_window_pulse(&mut self, window: Window, maximize: bool) {
         self.window_pulses.retain(|pulse| pulse.window != window);
+        let Some(index) = self
+            .clients
+            .iter()
+            .position(|client| client.window == window)
+        else {
+            return;
+        };
+        // A CSD window has no frame border to draw the pulse into. Ring the
+        // client rectangle with a short-lived overlay instead.
+        if self.clients[index].frame.is_none() {
+            let client = &self.clients[index];
+            let (x, y, width, height, scale) = (
+                client.x,
+                client.y,
+                client.width,
+                client.height,
+                client.decoration_scale,
+            );
+            self.spawn_ring(
+                window,
+                x,
+                y,
+                width,
+                height,
+                scale,
+                if maximize {
+                    GhostKind::Maximize
+                } else {
+                    GhostKind::Open
+                },
+            );
+            return;
+        }
         self.window_pulses.push(WindowPulse {
             window,
             started: Instant::now(),
@@ -1301,28 +1408,94 @@ impl Wm {
     }
 
     fn spawn_close_ghost(&mut self, client: &Client) {
-        let Some(frame) = client.frame else {
-            return;
-        };
         let scale = client.decoration_scale;
         let metrics = self.metrics().scaled(scale);
-        let (width, height) = metrics.frame_size(client.width, client.height);
+        // A framed window is ringed around its frame. CSD clients (Electron,
+        // GTK4) have no frame at all, but they still deserve the close
+        // animation: ring the client rectangle itself.
+        let (width, height) = if client.frame.is_some() {
+            metrics.frame_size(client.width, client.height)
+        } else {
+            (client.width, client.height)
+        };
+        self.spawn_ring(
+            client.window,
+            client.x,
+            client.y,
+            width,
+            height,
+            scale,
+            GhostKind::Close,
+        );
+    }
+
+    /// An accent ring over a window that has no frame to draw into. CSD
+    /// windows use this for the open and maximize pulses as well as the close
+    /// ghost.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_ring(
+        &mut self,
+        target: Window,
+        x: i16,
+        y: i16,
+        width: u16,
+        height: u16,
+        scale: f64,
+        kind: GhostKind,
+    ) {
         if width == 0 || height == 0 {
             return;
         }
+        let metrics = self.metrics().scaled(scale);
         let radius = if metrics.radius == 0 {
             (9.0 * scale).round().max(4.0) as u16
         } else {
             metrics.radius
         };
+        let (base_thickness, max_inset, duration, name) = match kind {
+            GhostKind::Close => (
+                (2.0 * scale).round().max(1.0) as u16,
+                (6.0 * scale).round().max(1.0) as u16,
+                Duration::from_millis(190),
+                "maverick close ghost",
+            ),
+            GhostKind::Open => (
+                (3.0 * scale).round().max(1.0) as u16,
+                0,
+                WINDOW_PULSE,
+                "maverick open pulse",
+            ),
+            GhostKind::Maximize => (
+                (2.0 * scale).round().max(1.0) as u16,
+                (5.0 * scale).round().max(1.0) as u16,
+                Duration::from_millis(260),
+                "maverick maximize pulse",
+            ),
+        };
+        // Maximise arrives as one EWMH message per axis. The first may start a
+        // pulse around the vertically maximised rectangle before the second
+        // has resized the other axis; drop the older ring for the same window
+        // so only one animation is visible.
+        let mut stale = Vec::new();
+        self.ghosts.retain(|ghost| {
+            if ghost.target == target {
+                stale.push(ghost.window);
+                false
+            } else {
+                true
+            }
+        });
+        for window in stale {
+            let _ = self.x11.conn.destroy_window(window);
+        }
         let accent = self.theme.accent;
         let pixel = (u32::from(accent.r) << 16) | (u32::from(accent.g) << 8) | u32::from(accent.b);
         let window = match self.x11.create_window(
             self.x11.root,
             self.x11.frame_depth(),
             self.x11.frame_visual(),
-            client.x,
-            client.y,
+            x,
+            y,
             width,
             height,
             &CreateWindowAux::new()
@@ -1335,15 +1508,18 @@ impl Wm {
                 return;
             }
         };
-        let base_thickness = (2.0 * scale).round().max(1.0) as u16;
-        let max_inset = (6.0 * scale).round().max(1.0) as u16;
+        let initial_inset = if kind == GhostKind::Maximize {
+            max_inset
+        } else {
+            0
+        };
         if let Err(err) = maverick_ui::shape::squircle_ring(
             &self.x11.conn,
             window,
             width,
             height,
             radius,
-            0,
+            initial_inset,
             base_thickness,
         ) {
             tracing::warn!(%err, "cannot shape close ghost");
@@ -1353,19 +1529,20 @@ impl Wm {
         let _ = maverick_ui::shape::ignore_input(&self.x11.conn, window);
         let _ = self
             .x11
-            .set_string(window, self.x11.atoms.net_wm_name, "maverick close ghost");
+            .set_string(window, self.x11.atoms.net_wm_name, name);
         let _ = self.x11.conn.map_window(window);
         self.ghosts.push(Ghost {
             window,
+            target,
             started: Instant::now(),
-            duration: Duration::from_millis(190),
+            duration,
             base_thickness,
             max_inset,
             width,
             height,
             radius,
+            kind,
         });
-        let _ = frame;
         let _ = self.x11.conn.flush();
     }
 
@@ -1383,10 +1560,24 @@ impl Wm {
                 let _ = self.x11.conn.destroy_window(ghost.window);
                 continue;
             }
-            let inset = (f32::from(ghost.max_inset) * progress).round() as u16;
-            let thickness = (f32::from(ghost.base_thickness) * (1.0 - progress))
-                .round()
-                .max(1.0) as u16;
+            let (inset, thickness) = match ghost.kind {
+                GhostKind::Close => (
+                    (f32::from(ghost.max_inset) * progress).round() as u16,
+                    (f32::from(ghost.base_thickness) * (1.0 - progress))
+                        .round()
+                        .max(1.0) as u16,
+                ),
+                GhostKind::Open => (
+                    0,
+                    (f32::from(ghost.base_thickness) * (1.0 - progress))
+                        .round()
+                        .max(1.0) as u16,
+                ),
+                GhostKind::Maximize => (
+                    (f32::from(ghost.max_inset) * (1.0 - progress)).round() as u16,
+                    ghost.base_thickness,
+                ),
+            };
             if let Err(err) = maverick_ui::shape::squircle_ring(
                 &self.x11.conn,
                 ghost.window,
@@ -1410,7 +1601,7 @@ impl Wm {
         let _ = self.x11.conn.flush();
     }
 
-    fn unmanage(&mut self, window: Window) {
+    fn unmanage(&mut self, window: Window, destroyed: bool) {
         let Some(index) = self
             .clients
             .iter()
@@ -1423,7 +1614,7 @@ impl Wm {
         self.window_pulses.retain(|pulse| pulse.window != window);
         let closing = self.closing.remove(&window);
 
-        if closing {
+        if closing || destroyed {
             self.spawn_close_ghost(&client);
         }
 
@@ -2343,20 +2534,25 @@ impl Wm {
     }
 
     fn redraw_decoration(&mut self, window: Window) {
+        self.decor_activity = Instant::now();
         let focus = self.focus == Some(window);
 
-        let Some(client) = self.clients.iter().find(|client| client.window == window) else {
+        let Some(index) = self
+            .clients
+            .iter()
+            .position(|client| client.window == window)
+        else {
             return;
         };
-        let Some(frame) = client.frame else {
+        let Some(frame) = self.clients[index].frame else {
             return;
         };
 
-        let scale = client.decoration_scale;
+        let scale = self.clients[index].decoration_scale;
         let metrics = self.metrics().scaled(scale);
-        let (width, height) = metrics.frame_size(client.width, client.height);
+        let (width, height) =
+            metrics.frame_size(self.clients[index].width, self.clients[index].height);
 
-        let buttons = self.config.decorations.buttons.clone();
         let show_title = self.config.decorations.show_title;
         let font_size = (self.config.bar.font_size * 1.15).max(8.0);
         let flash = self
@@ -2384,16 +2580,20 @@ impl Wm {
                 maximize: pulse.maximize,
             });
 
-        let client = client.clone();
-
+        // The cache is mutated while the title and stacking bit are read;
+        // those are disjoint fields, so an animation frame does not clone the
+        // whole `Client` the way it used to.
+        let client = &mut self.clients[index];
         let spec = decor::FrameSpec {
             metrics,
-            client: &client,
+            title: &client.title,
+            above: client.above,
+            cache: &mut client.decor,
             frame,
             width,
             height,
             focused: focus,
-            buttons: &buttons,
+            buttons: &self.config.decorations.buttons,
             show_title,
             font_size,
             scale,
@@ -2654,11 +2854,14 @@ impl Wm {
                 });
 
                 if !synthetic && (from_client || from_frame) {
-                    self.unmanage(event.window);
+                    self.unmanage(event.window, false);
                 }
             }
             Event::DestroyNotify(event) => {
-                self.unmanage(event.window);
+                // The client destroyed its window. This is what a CSD app does
+                // when its own close button is clicked: no WM close request is
+                // involved, but the close animation should still play.
+                self.unmanage(event.window, true);
             }
             Event::XinputTouchBegin(event) => {
                 self.touch_begin(event.deviceid, event.detail, event.root_x, event.root_y);
@@ -2693,6 +2896,20 @@ impl Wm {
                     tracing::debug!(window = drag.window, "drag end");
                     self.last_drag_redraw = None;
                     let _ = self.x11.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+                    // The pointer may have moved again after the last applied
+                    // frame, so use the release coordinates for the final
+                    // geometry instead of leaving the client one step behind.
+                    if let DragMode::Resize(edges) = drag.mode
+                        && let Some(index) = self
+                            .clients
+                            .iter()
+                            .position(|client| client.window == drag.window)
+                    {
+                        let dx = i32::from(event.root_x - drag.start_pointer.0);
+                        let dy = i32::from(event.root_y - drag.start_pointer.1);
+                        self.resize_drag(index, drag.start_geometry, edges, dx, dy, true);
+                        self.last_drag_redraw = None;
+                    }
                     // The press raised it, but focus-follows-mouse may have
                     // raised another window while the pointer was outside the
                     // frame; put the window the user was moving back on top.
@@ -3545,6 +3762,7 @@ impl Wm {
                         };
 
                         self.focus_window(window);
+                        self.last_drag_redraw = None;
                         self.drag = Some(Drag {
                             window,
                             start_pointer: (event.root_x, event.root_y),
@@ -3724,8 +3942,17 @@ impl Wm {
         };
 
         let scale = self.clients[index].decoration_scale;
-        let metrics = self.metrics().scaled(scale);
         let framed = self.clients[index].frame.is_some();
+        let metrics = if framed {
+            self.metrics().scaled(scale)
+        } else {
+            DecorMetrics {
+                title_height: 0,
+                side: 0,
+                bottom: 0,
+                radius: 0,
+            }
+        };
 
         if on_frame && event.detail == 1 && self.config.decorations.enabled {
             let (frame_width, _) =
@@ -3763,10 +3990,18 @@ impl Wm {
         let movable = !(self.clients[index].fullscreen
             || (self.clients[index].maximized_horz && self.clients[index].maximized_vert));
 
-        if event.detail == 1 && framed && movable {
+        // Unframed/CSD clients cover their whole rectangle, so a press on the
+        // outer few pixels is the only place the WM can offer a resize handle.
+        // Without this, Electron `frame:false` and GTK4 windows had no WM edge
+        // to grab and could not be resized at all.
+        if event.detail == 1 && movable {
             let (frame_width, frame_height) =
                 metrics.frame_size(self.clients[index].width, self.clients[index].height);
-            let grip = (10.0 * scale).round().max(8.0) as i32;
+            let grip = if framed {
+                (10.0 * scale).round().max(8.0) as i32
+            } else {
+                (7.0 * scale).round().max(5.0) as i32
+            };
             let (offset_x, offset_y) = metrics.client_offset();
             let x = i32::from(event.event_x) + if on_frame { 0 } else { i32::from(offset_x) };
             let y = i32::from(event.event_y) + if on_frame { 0 } else { i32::from(offset_y) };
@@ -3920,6 +4155,7 @@ impl Wm {
         edges: ResizeEdges,
         dx: i32,
         dy: i32,
+        force: bool,
     ) {
         let window = self.clients[index].window;
         let framed = self.clients[index].frame.is_some();
@@ -4013,6 +4249,31 @@ impl Wm {
                 as u16;
         let (offset_x, offset_y) = metrics.client_offset();
 
+        // A pointer clamped at the work-area edge keeps producing motion with
+        // the same target geometry. Re-sending both Configure requests and a
+        // full title upload for those is pure noise.
+        let client = &self.clients[index];
+        if client.x == left as i16
+            && client.y == top as i16
+            && client.width == client_width
+            && client.height == client_height
+        {
+            return;
+        }
+
+        let now = Instant::now();
+        if !force
+            && self
+                .last_drag_redraw
+                .is_some_and(|last| now.duration_since(last) < Duration::from_millis(16))
+        {
+            return;
+        }
+
+        // Move the frame and the client together. Configuring the frame on
+        // every event while the client lagged at 60 Hz let the border run
+        // ahead of the content and exposed the frame background during a fast
+        // drag. One cadence keeps the two rectangles identical on screen.
         let outer = self.clients[index].outer();
         let _ = self.x11.conn.configure_window(
             outer,
@@ -4039,17 +4300,11 @@ impl Wm {
         self.clients[index].width = client_width;
         self.clients[index].height = client_height;
 
-        // Redraw the title bar often enough to follow, but not on every motion
-        // event: a full vector render and upload per pixel is what made the
-        // old drag lag behind the pointer.
-        let now = Instant::now();
-        if self
-            .last_drag_redraw
-            .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(50))
-        {
-            self.redraw_decoration(window);
-            self.last_drag_redraw = Some(now);
-        }
+        // Frame, client and title strip move in one step at up to 120 Hz. The
+        // release forces the final step, so the last motion can never be left
+        // inside the throttle window.
+        self.redraw_decoration(window);
+        self.last_drag_redraw = Some(now);
 
         self.x11.flush();
     }
@@ -4113,6 +4368,7 @@ impl Wm {
                     edges,
                     i32::from(dx),
                     i32::from(dy),
+                    false,
                 );
             }
         }
@@ -4310,6 +4566,11 @@ impl Wm {
         let metrics = DecorMetrics::from_config(&self.config.decorations);
         self.theme = Theme::load(&self.config.theme, metrics.radius, composited)?;
         self.text = TextEngine::new(&self.config.bar.font.clone())?;
+        // Theme colours and decoration metrics changed; the cached shape and
+        // edge keys describe the old theme.
+        for client in &mut self.clients {
+            client.decor = crate::client::DecorCache::default();
+        }
 
         self.grab_keys()?;
         self.grab_buttons()?;

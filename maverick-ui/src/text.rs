@@ -10,14 +10,62 @@
 //! `docs/GAPS.md`, and it is why the font size is a render-time argument rather
 //! than a cached bitmap.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use anyhow::{Result, anyhow};
 use fontdue::{Font, FontSettings};
 
 use crate::theme::{Raster, Rgba};
 
+const GLYPH_CACHE_BUDGET: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct GlyphKey {
+    bold: bool,
+    ch: char,
+    px_bits: u32,
+}
+
+struct CachedGlyph {
+    metrics: fontdue::Metrics,
+    coverage: Vec<u8>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct GlyphCache {
+    current: HashMap<GlyphKey, Rc<CachedGlyph>>,
+    previous: HashMap<GlyphKey, Rc<CachedGlyph>>,
+    bytes: usize,
+}
+
+impl GlyphCache {
+    fn get(&mut self, key: GlyphKey) -> Option<Rc<CachedGlyph>> {
+        if let Some(glyph) = self.current.get(&key) {
+            return Some(glyph.clone());
+        }
+        let glyph = self.previous.remove(&key)?;
+        self.bytes = self.bytes.saturating_add(glyph.bytes);
+        self.current.insert(key, glyph.clone());
+        Some(glyph)
+    }
+
+    fn insert(&mut self, key: GlyphKey, glyph: Rc<CachedGlyph>) {
+        self.bytes = self.bytes.saturating_add(glyph.bytes);
+        self.current.insert(key, glyph);
+        if self.bytes > GLYPH_CACHE_BUDGET {
+            self.previous = std::mem::take(&mut self.current);
+            self.bytes = 0;
+        }
+    }
+}
+
 pub struct TextEngine {
     font: Font,
     bold: Option<Font>,
+    glyphs: RefCell<GlyphCache>,
 }
 
 impl TextEngine {
@@ -51,7 +99,11 @@ impl TextEngine {
 
         tracing::debug!("text engine ready");
 
-        Ok(Self { font, bold })
+        Ok(Self {
+            font,
+            bold,
+            glyphs: RefCell::new(GlyphCache::default()),
+        })
     }
 
     fn font(&self, bold: bool) -> &Font {
@@ -62,13 +114,48 @@ impl TextEngine {
         }
     }
 
+    fn glyph(&self, bold: bool, ch: char, px: f32) -> Rc<CachedGlyph> {
+        let key = GlyphKey {
+            bold,
+            ch,
+            px_bits: px.to_bits(),
+        };
+        if let Some(glyph) = self.glyphs.borrow_mut().get(key) {
+            return glyph;
+        }
+        let (metrics, coverage) = self.font(bold).rasterize(ch, px);
+        let bytes = coverage.len();
+        let glyph = Rc::new(CachedGlyph {
+            metrics,
+            coverage,
+            bytes,
+        });
+        self.glyphs.borrow_mut().insert(key, glyph.clone());
+        glyph
+    }
+
+    fn measure_cached(&self, bold: bool, text: &str, px: f32) -> (f32, f32) {
+        let mut width = 0.0f32;
+        let mut height = 0.0f32;
+        for ch in text.chars() {
+            let glyph = self.glyph(bold, ch, px);
+            width += glyph.metrics.advance_width;
+            height = height.max(glyph.metrics.height as f32);
+        }
+        let ascent = self
+            .font(bold)
+            .horizontal_line_metrics(px)
+            .map_or(px, |line| line.ascent);
+        (width, height.max(ascent))
+    }
+
     /// Width and height of `text` at `px`, in pixels.
     pub fn measure(&self, text: &str, px: f32) -> (f32, f32) {
-        measure_font(&self.font, text, px)
+        self.measure_cached(false, text, px)
     }
 
     pub fn measure_bold(&self, text: &str, px: f32) -> (f32, f32) {
-        measure_font(self.font(true), text, px)
+        self.measure_cached(true, text, px)
     }
 
     /// Baseline that vertically centres a line of `px` text at `centre`.
@@ -90,7 +177,8 @@ impl TextEngine {
             if ch.is_whitespace() {
                 continue;
             }
-            let (metrics, _) = self.font.rasterize(ch, px);
+            let glyph = self.glyph(false, ch, px);
+            let metrics = glyph.metrics;
             if metrics.height == 0 {
                 continue;
             }
@@ -109,8 +197,19 @@ impl TextEngine {
 
     /// Size of the box [`Self::draw_rotated_cw`] needs, in device pixels.
     pub fn rotated_size(&self, text: &str, px: f32) -> (u16, u16) {
-        let (text_width, line_height, _) = rotated_parts(&self.font, text, px);
+        let (text_width, line_height, _) = self.rotated_cached(text, px);
         (line_height, text_width)
+    }
+
+    fn rotated_cached(&self, text: &str, px: f32) -> (u16, u16, f32) {
+        let (text_width, _) = self.measure_cached(false, text, px);
+        let line = self.font.horizontal_line_metrics(px);
+        let ascent = line.map_or(px, |line| line.ascent);
+        let descent = line.map_or(0.0, |line| line.descent);
+        let width = (text_width.ceil() as u16).saturating_add(2).max(1);
+        let height = ((ascent - descent).ceil() as u16).saturating_add(2).max(1);
+        let baseline = ascent + 1.0;
+        (width, height, baseline)
     }
 
     /// Draw `text` rotated clockwise, with its top-left corner at `left`,
@@ -125,10 +224,10 @@ impl TextEngine {
         px: f32,
         colour: Rgba,
     ) {
-        let (text_width, line_height, baseline) = rotated_parts(&self.font, text, px);
+        let (text_width, line_height, baseline) = self.rotated_cached(text, px);
 
         let mut source = Raster::new(text_width, line_height);
-        draw_font(&self.font, &mut source, text, 1.0, baseline, px, colour);
+        self.draw_cached(false, &mut source, text, 1.0, baseline, px, colour);
         if source.data.iter().all(|byte| *byte == 0) {
             return;
         }
@@ -168,7 +267,7 @@ impl TextEngine {
         px: f32,
         colour: Rgba,
     ) {
-        draw_font(&self.font, raster, text, x, baseline_y, px, colour);
+        self.draw_cached(false, raster, text, x, baseline_y, px, colour);
     }
 
     pub fn draw_bold(
@@ -180,7 +279,55 @@ impl TextEngine {
         px: f32,
         colour: Rgba,
     ) {
-        draw_font(self.font(true), raster, text, x, baseline_y, px, colour);
+        self.draw_cached(true, raster, text, x, baseline_y, px, colour);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_cached(
+        &self,
+        bold: bool,
+        raster: &mut Raster,
+        text: &str,
+        x: f32,
+        baseline_y: f32,
+        px: f32,
+        colour: Rgba,
+    ) {
+        let mut pen = x;
+        let width = i32::from(raster.width);
+        let height = i32::from(raster.height);
+
+        for ch in text.chars() {
+            let glyph = self.glyph(bold, ch, px);
+            let metrics = glyph.metrics;
+
+            let left = pen.round() as i32 + metrics.xmin;
+            let top = baseline_y.round() as i32 - metrics.height as i32 - metrics.ymin;
+
+            for row in 0..metrics.height {
+                let y = top + row as i32;
+                if y < 0 || y >= height {
+                    continue;
+                }
+
+                for col in 0..metrics.width {
+                    let x = left + col as i32;
+                    if x < 0 || x >= width {
+                        continue;
+                    }
+
+                    let alpha = glyph.coverage[row * metrics.width + col];
+                    if alpha == 0 {
+                        continue;
+                    }
+
+                    let offset = ((y * width + x) * 4) as usize;
+                    blend(raster, offset, colour, alpha);
+                }
+            }
+
+            pen += metrics.advance_width;
+        }
     }
 }
 
@@ -200,81 +347,6 @@ fn load_font(
     let (bytes, index) = database.with_face_data(id, |data, index| (data.to_vec(), index))?;
     tracing::debug!(index, weight = weight.0, "font face loaded");
     Font::from_bytes(bytes, FontSettings::default()).ok()
-}
-
-fn measure_font(font: &Font, text: &str, px: f32) -> (f32, f32) {
-    let mut width = 0.0f32;
-    let mut height = 0.0f32;
-
-    for ch in text.chars() {
-        let (metrics, _) = font.rasterize(ch, px);
-        width += metrics.advance_width;
-        height = height.max(metrics.height as f32);
-    }
-
-    let ascent = font
-        .horizontal_line_metrics(px)
-        .map_or(px, |line| line.ascent);
-
-    (width, height.max(ascent))
-}
-
-fn draw_font(
-    font: &Font,
-    raster: &mut Raster,
-    text: &str,
-    x: f32,
-    baseline_y: f32,
-    px: f32,
-    colour: Rgba,
-) {
-    let mut pen = x;
-    let width = i32::from(raster.width);
-    let height = i32::from(raster.height);
-
-    for ch in text.chars() {
-        let (metrics, coverage) = font.rasterize(ch, px);
-
-        let left = pen.round() as i32 + metrics.xmin;
-        let top = baseline_y.round() as i32 - metrics.height as i32 - metrics.ymin;
-
-        for row in 0..metrics.height {
-            let y = top + row as i32;
-            if y < 0 || y >= height {
-                continue;
-            }
-
-            for col in 0..metrics.width {
-                let x = left + col as i32;
-                if x < 0 || x >= width {
-                    continue;
-                }
-
-                let alpha = coverage[row * metrics.width + col];
-                if alpha == 0 {
-                    continue;
-                }
-
-                let offset = ((y * width + x) * 4) as usize;
-                blend(raster, offset, colour, alpha);
-            }
-        }
-
-        pen += metrics.advance_width;
-    }
-}
-
-/// Rotated glyph block dimensions and the baseline used to draw it before
-/// rotation.
-fn rotated_parts(font: &Font, text: &str, px: f32) -> (u16, u16, f32) {
-    let (text_width, _) = measure_font(font, text, px);
-    let line = font.horizontal_line_metrics(px);
-    let ascent = line.map_or(px, |line| line.ascent);
-    let descent = line.map_or(0.0, |line| line.descent);
-    let width = (text_width.ceil() as u16).saturating_add(2).max(1);
-    let height = ((ascent - descent).ceil() as u16).saturating_add(2).max(1);
-    let baseline = ascent + 1.0;
-    (width, height, baseline)
 }
 
 /// Source-over a premultiplied RGBA pixel onto a premultiplied destination.

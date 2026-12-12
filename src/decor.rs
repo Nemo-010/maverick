@@ -8,12 +8,16 @@
 //! Sizes in the config are logical pixels; [`DecorMetrics::scaled`] turns them
 //! into the device pixels for the output the window sits on.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use anyhow::Result;
 use resvg::tiny_skia;
 use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt as _, Window};
 
-use crate::client::Client;
+use crate::client::{BaseKey, DecorCache, EdgeKey};
 use crate::config::{Button, Decorations};
+use crate::damage::upload_raster_diff;
 use crate::text::TextEngine;
 use crate::theme::{Raster, Theme};
 use crate::x11::X11;
@@ -130,7 +134,9 @@ pub struct Pulse {
 
 pub struct FrameSpec<'a> {
     pub metrics: DecorMetrics,
-    pub client: &'a Client,
+    pub title: &'a str,
+    pub above: bool,
+    pub cache: &'a mut DecorCache,
     pub frame: Window,
     pub width: u16,
     pub height: u16,
@@ -153,7 +159,9 @@ pub fn draw_frame(
 ) -> Result<()> {
     let FrameSpec {
         metrics,
-        client,
+        title,
+        above,
+        cache,
         frame,
         width,
         height,
@@ -176,182 +184,130 @@ pub fn draw_frame(
     // behind a window nobody sees. Fill the frame with the solid surface colour
     // and draw only the title strip.
     let background = theme.bar_background;
-    let pixel =
-        (u32::from(background.r) << 16) | (u32::from(background.g) << 8) | u32::from(background.b);
-    let _ = x11.conn.change_window_attributes(
-        frame,
-        &ChangeWindowAttributesAux::new().background_pixel(pixel),
-    );
     let strip_height = metrics.title_height.min(height);
     let radius = if metrics.radius == 0 {
         (9.0 * scale).round().max(4.0) as u16
     } else {
         metrics.radius
     };
-    if let Err(err) = maverick_ui::shape::squircle_corners(&x11.conn, frame, width, height, radius)
-    {
-        tracing::warn!(%err, "cannot shape the window frame");
-    }
-    // Everything below the strip is behind the client. Clearing the whole 4K
-    // frame there was another full-screen write per redraw; the server already
-    // fills newly exposed border pixels from `background_pixel`.
-    let _ = x11
-        .conn
-        .clear_area(false, frame, 0, 0, width, strip_height.max(1));
-    let mut canvas = Raster::new(width, strip_height.max(1));
-
-    // Background for the visible title strip. The asset is stretched to the
-    // strip size, which is what a vector title bar is for: one SVG, any width,
-    // no tiling seam.
-    if strip_height > 0
-        && let Some(background) = theme.image("title", width, strip_height)
-    {
-        blit(&mut canvas, &background, 0, 0, theme.background_opacity);
-        if focused {
-            crate::theme::paint_vertical_gradient(
-                &mut canvas,
-                0.0,
-                0.0,
-                f32::from(width),
-                f32::from(strip_height),
-                theme.accent.with_alpha(0x18),
-                theme.accent.with_alpha(0x04),
-            );
-        }
-    }
-
-    // Pin on the far left; the other buttons stay right-to-left on the right.
-    let button_size = metrics.button_size();
-    let mut button_x = i32::from(width) - i32::from(metrics.side) - button_size;
-    let pin = buttons.contains(&Button::Pin);
-
-    if button_size > 0 {
-        if pin && hover == Some(Button::Pin) {
-            paint_button_hover(
-                &mut canvas,
-                theme,
-                i32::from(metrics.side),
-                i32::from(metrics.side),
-                button_size,
-                scale,
-            );
-        }
-
-        if pin
-            && let Some(image) = theme.image("button-pin", button_size as u16, button_size as u16)
+    // The shape depends only on the frame size and radius. Hover, pulse and
+    // close animations redraw the same window many times; re-sending the Shape
+    // request on each of those frames was pure overhead.
+    if cache.shape != Some((width, height, radius)) {
+        cache.shape = Some((width, height, radius));
+        let pixel = (u32::from(background.r) << 16)
+            | (u32::from(background.g) << 8)
+            | u32::from(background.b);
+        let _ = x11.conn.change_window_attributes(
+            frame,
+            &ChangeWindowAttributesAux::new().background_pixel(pixel),
+        );
+        if let Err(err) =
+            maverick_ui::shape::squircle_corners(&x11.conn, frame, width, height, radius)
         {
-            let y = i32::from(metrics.side);
-            blit(
-                &mut canvas,
-                &image,
-                i32::from(metrics.side),
-                y,
-                if client.above { 1.0 } else { 0.55 },
-            );
-            if client.above {
-                for row in y + button_size - 2..y + button_size {
-                    for col in i32::from(metrics.side)..i32::from(metrics.side) + button_size {
-                        if row < 0 || col < 0 {
-                            continue;
-                        }
-                        let offset = ((row * i32::from(width) + col) * 4) as usize;
-                        canvas.data[offset] = theme.accent.r;
-                        canvas.data[offset + 1] = theme.accent.g;
-                        canvas.data[offset + 2] = theme.accent.b;
-                        canvas.data[offset + 3] = 0xff;
-                    }
-                }
-            }
-        }
-
-        for button in buttons {
-            if *button == Button::Pin {
-                continue;
-            }
-            let name = match button {
-                Button::Close => "button-close",
-                Button::Maximize => "button-maximize",
-                Button::Minimize => "button-minimize",
-                Button::Pin => continue,
-            };
-
-            if hover == Some(*button) {
-                paint_button_hover(
-                    &mut canvas,
-                    theme,
-                    button_x,
-                    i32::from(metrics.side),
-                    button_size,
-                    scale,
-                );
-            }
-
-            if let Some(image) = theme.image(name, button_size as u16, button_size as u16) {
-                let colour = if focused { 1.0 } else { 0.55 };
-                blit(
-                    &mut canvas,
-                    &image,
-                    button_x,
-                    i32::from(metrics.side),
-                    colour,
-                );
-            }
-
-            button_x -= button_size + i32::from(metrics.side.max(1));
+            tracing::warn!(%err, "cannot shape the window frame");
         }
     }
-
-    if show_title && !client.title.is_empty() && metrics.title_height > 0 {
-        let px = font_size * (f64::from(metrics.title_height) / 30.0).max(0.6) as f32;
-        let (text_width, _) = text.measure(&client.title, px);
-
-        let pin_width = if pin {
-            button_size + i32::from(metrics.side)
-        } else {
-            0
-        };
-        let title_left = i32::from(metrics.side)
-            + pin_width
-            + (8.0 * f64::from(metrics.side).clamp(1.0, 2.0)) as i32;
-        let available = (button_x - title_left).max(0) as f32;
-        let title = if text_width > available {
-            ellipsize(text, &client.title, px, available)
-        } else {
-            client.title.clone()
-        };
-
-        let baseline = text.baseline_for(&title, f64::from(metrics.title_height) as f32 / 2.0, px);
-
-        let colour = if focused {
-            theme.bar_foreground
-        } else {
-            theme.bar_foreground.with_alpha(0xa0)
-        };
-
-        text.draw(&mut canvas, &title, title_left as f32, baseline, px, colour);
-    }
-
-    if let Some((x, y, progress)) = flash {
-        draw_click_flash(&mut canvas, (x, y), scale, progress, theme.accent);
-    }
+    let strip = strip_height.max(1);
+    // One allocation per redraw, not one persistent buffer per client: a
+    // 4K title strip is close to a megabyte, and most windows are idle most of
+    // the time. The previous pixels are still kept for the damage diff.
+    let mut canvas = Raster::new(width, strip);
 
     let (outline_top, outline_bottom) = if focused {
         (theme.outline_top_focused(), theme.outline_bottom_focused())
     } else {
         (theme.outline_top(), theme.outline_bottom())
     };
-    crate::theme::paint_surface_outline_gradient(
-        &mut canvas,
-        0.0,
-        0.0,
-        f32::from(width),
-        f32::from(height),
-        [radius as f32; 4],
-        scale as f32,
-        outline_top,
-        outline_bottom,
-        crate::theme::OmitEdge::None,
-    );
+
+    // A pulse redraws the strip at 60 Hz for a quarter of a second. Keep the
+    // static contents (background SVG, buttons, title, outline) in a buffer and
+    // only draw the moving ring on top. The buffer is dropped when the pulse
+    // ends, so it does not add to idle memory. Flash frames keep the direct
+    // path: the ripple is drawn under the outline there.
+    let use_base = pulse.is_some() && flash.is_none();
+    if use_base {
+        let mut hasher = DefaultHasher::new();
+        title.hash(&mut hasher);
+        let base_key = BaseKey {
+            width,
+            strip,
+            strip_height,
+            side: metrics.side,
+            focused,
+            above,
+            hover,
+            title_hash: hasher.finish(),
+            font_bits: font_size.to_bits(),
+            scale_bits: scale.to_bits(),
+            show_title,
+            buttons_hash: buttons.iter().fold(0u64, |hash, button| {
+                hash.wrapping_mul(31).wrapping_add(*button as u64)
+            }),
+            radius,
+        };
+        if cache.base_key != Some(base_key) || cache.base.is_none() {
+            let mut base = match cache.base.take() {
+                Some(mut base) if base.width == width && base.height == strip => {
+                    base.data.fill(0);
+                    base
+                }
+                _ => Raster::new(width, strip),
+            };
+            draw_strip_base(
+                &mut base,
+                theme,
+                text,
+                metrics,
+                width,
+                height,
+                strip_height,
+                focused,
+                buttons,
+                show_title,
+                font_size,
+                scale,
+                title,
+                above,
+                hover,
+                radius,
+                outline_top,
+                outline_bottom,
+            );
+            cache.base = Some(base);
+            cache.base_key = Some(base_key);
+        }
+        if let Some(base) = cache.base.as_ref() {
+            canvas.data.copy_from_slice(&base.data);
+        }
+    } else {
+        cache.base = None;
+        cache.base_key = None;
+        draw_strip_base(
+            &mut canvas,
+            theme,
+            text,
+            metrics,
+            width,
+            height,
+            strip_height,
+            focused,
+            buttons,
+            show_title,
+            font_size,
+            scale,
+            title,
+            above,
+            hover,
+            radius,
+            outline_top,
+            outline_bottom,
+        );
+    }
+
+    if let Some((x, y, progress)) = flash {
+        draw_click_flash(&mut canvas, (x, y), scale, progress, theme.accent);
+    }
     if let Some(pulse) = pulse {
         let progress = pulse.progress.clamp(0.0, 1.0);
         if pulse.maximize {
@@ -387,14 +343,9 @@ pub fn draw_frame(
     }
 
     let depth = x11.frame_depth();
-    x11.put_rgba_region(
-        frame,
-        depth,
-        (0, 0),
-        width,
-        strip_height.max(1),
-        &canvas.data,
-    )?;
+    let previous = cache.strip.take();
+    upload_raster_diff(x11, frame, depth, previous.as_ref(), &canvas)?;
+    cache.strip = Some(canvas);
     paint_frame_edges(
         x11,
         frame,
@@ -410,9 +361,174 @@ pub fn draw_frame(
         theme.accent,
         theme.bar_background,
         scale,
+        focused,
+        cache,
     )?;
 
     Ok(())
+}
+
+/// Everything in the title strip that does not move during a pulse.
+#[allow(clippy::too_many_arguments)]
+fn draw_strip_base(
+    canvas: &mut Raster,
+    theme: &mut Theme,
+    text: &TextEngine,
+    metrics: DecorMetrics,
+    width: u16,
+    height: u16,
+    strip_height: u16,
+    focused: bool,
+    buttons: &[Button],
+    show_title: bool,
+    font_size: f32,
+    scale: f64,
+    title: &str,
+    above: bool,
+    hover: Option<Button>,
+    radius: u16,
+    outline_top: crate::theme::Rgba,
+    outline_bottom: crate::theme::Rgba,
+) {
+    // Background for the visible title strip. The asset is stretched to the
+    // strip size, which is what a vector title bar is for: one SVG, any width,
+    // no tiling seam.
+    let background_opacity = theme.background_opacity;
+    if strip_height > 0
+        && let Some(background) = theme.image_ref("title", width, strip_height)
+    {
+        blit(canvas, background, 0, 0, background_opacity);
+        if focused {
+            crate::theme::paint_vertical_gradient(
+                canvas,
+                0.0,
+                0.0,
+                f32::from(width),
+                f32::from(strip_height),
+                theme.accent.with_alpha(0x18),
+                theme.accent.with_alpha(0x04),
+            );
+        }
+    }
+
+    // Pin on the far left; the other buttons stay right-to-left on the right.
+    let button_size = metrics.button_size();
+    let mut button_x = i32::from(width) - i32::from(metrics.side) - button_size;
+    let pin = buttons.contains(&Button::Pin);
+
+    if button_size > 0 {
+        if pin && hover == Some(Button::Pin) {
+            paint_button_hover(
+                canvas,
+                theme,
+                i32::from(metrics.side),
+                i32::from(metrics.side),
+                button_size,
+                scale,
+            );
+        }
+
+        if pin
+            && let Some(image) =
+                theme.image_ref("button-pin", button_size as u16, button_size as u16)
+        {
+            let y = i32::from(metrics.side);
+            blit(
+                canvas,
+                image,
+                i32::from(metrics.side),
+                y,
+                if above { 1.0 } else { 0.55 },
+            );
+            if above {
+                for row in y + button_size - 2..y + button_size {
+                    for col in i32::from(metrics.side)..i32::from(metrics.side) + button_size {
+                        if row < 0 || col < 0 {
+                            continue;
+                        }
+                        let offset = ((row * i32::from(width) + col) * 4) as usize;
+                        canvas.data[offset] = theme.accent.r;
+                        canvas.data[offset + 1] = theme.accent.g;
+                        canvas.data[offset + 2] = theme.accent.b;
+                        canvas.data[offset + 3] = 0xff;
+                    }
+                }
+            }
+        }
+
+        for button in buttons {
+            if *button == Button::Pin {
+                continue;
+            }
+            let name = match button {
+                Button::Close => "button-close",
+                Button::Maximize => "button-maximize",
+                Button::Minimize => "button-minimize",
+                Button::Pin => continue,
+            };
+
+            if hover == Some(*button) {
+                paint_button_hover(
+                    canvas,
+                    theme,
+                    button_x,
+                    i32::from(metrics.side),
+                    button_size,
+                    scale,
+                );
+            }
+
+            if let Some(image) = theme.image_ref(name, button_size as u16, button_size as u16) {
+                let colour = if focused { 1.0 } else { 0.55 };
+                blit(canvas, image, button_x, i32::from(metrics.side), colour);
+            }
+
+            button_x -= button_size + i32::from(metrics.side.max(1));
+        }
+    }
+
+    if show_title && !title.is_empty() && metrics.title_height > 0 {
+        let px = font_size * (f64::from(metrics.title_height) / 30.0).max(0.6) as f32;
+        let (text_width, _) = text.measure(title, px);
+
+        let pin_width = if pin {
+            button_size + i32::from(metrics.side)
+        } else {
+            0
+        };
+        let title_left = i32::from(metrics.side)
+            + pin_width
+            + (8.0 * f64::from(metrics.side).clamp(1.0, 2.0)) as i32;
+        let available = (button_x - title_left).max(0) as f32;
+        let title = if text_width > available {
+            ellipsize(text, title, px, available)
+        } else {
+            title.to_string()
+        };
+
+        let baseline = text.baseline_for(&title, f64::from(metrics.title_height) as f32 / 2.0, px);
+
+        let colour = if focused {
+            theme.bar_foreground
+        } else {
+            theme.bar_foreground.with_alpha(0xa0)
+        };
+
+        text.draw(canvas, &title, title_left as f32, baseline, px, colour);
+    }
+
+    crate::theme::paint_surface_outline_gradient(
+        canvas,
+        0.0,
+        0.0,
+        f32::from(width),
+        f32::from(height),
+        [radius as f32; 4],
+        scale as f32,
+        outline_top,
+        outline_bottom,
+        crate::theme::OmitEdge::None,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -471,10 +587,31 @@ fn paint_frame_edges(
     accent: crate::theme::Rgba,
     background: crate::theme::Rgba,
     scale: f64,
+    focused: bool,
+    cache: &mut DecorCache,
 ) -> Result<()> {
     if width == 0 || height == 0 {
         return Ok(());
     }
+    let key = EdgeKey {
+        width,
+        height,
+        strip,
+        side: side_width,
+        bottom,
+        radius,
+        scale_bits: scale.to_bits(),
+        focused,
+    };
+    // Hover and click-flash frames only change the strip. The edges were
+    // already painted for this geometry and focus state; re-sending the side
+    // bands and corner arcs on every animation frame was pure overhead.
+    if pulse.is_none() && cache.edge_key == Some(key) {
+        return Ok(());
+    }
+    // A pulse moves a ring across the edges. Mark the static paint stale so the
+    // frame after the pulse clears the last ring.
+    cache.edge_key = if pulse.is_none() { Some(key) } else { None };
     let depth = x11.frame_depth();
     let side_height = height.saturating_sub(strip);
     let side_band = side_width.min(width / 2);
@@ -687,12 +824,10 @@ fn paint_button_hover(
     size: i32,
     scale: f64,
 ) {
-    if let Some(image) = theme
-        .has_asset("hover")
-        .then(|| theme.image("hover", size as u16, size as u16))
-        .flatten()
+    if theme.has_asset("hover")
+        && let Some(image) = theme.image_ref("hover", size as u16, size as u16)
     {
-        blit(canvas, &image, x, y, 1.0);
+        blit(canvas, image, x, y, 1.0);
         return;
     }
 

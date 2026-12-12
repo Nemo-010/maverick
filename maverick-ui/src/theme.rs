@@ -9,7 +9,7 @@
 //! title bar is redrawn on every damage event; re-running the SVG parser per
 //! frame would be the one obvious way to make this slow.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -215,9 +215,15 @@ impl Rgba {
 }
 
 /// Where the theme's assets live, plus the colours from the config.
+/// Rasterised assets kept at once. A dragged title bar asks for a new width on
+/// every motion event, and a 4K strip is around a megabyte, so the cache is
+/// bounded by entry count and evicts the least recently used one.
+const THEME_CACHE_LIMIT: usize = 32;
+
 pub struct Theme {
     dir: Option<PathBuf>,
     cache: HashMap<(String, u16, u16), Raster>,
+    cache_order: VecDeque<(String, u16, u16)>,
     /// Parsed SVG trees, reused when the same asset is rasterised at many
     /// widths during a resize. Parsing was the expensive half of the work.
     svg_trees: HashMap<String, resvg::usvg::Tree>,
@@ -341,6 +347,7 @@ impl Theme {
         let mut theme = Self {
             dir,
             cache: HashMap::new(),
+            cache_order: VecDeque::new(),
             svg_trees: HashMap::new(),
             bar_background,
             bar_background_top,
@@ -404,37 +411,49 @@ impl Theme {
     /// SVGs whose own size should be respected; a stretchable asset ignores it
     /// because the caller already multiplied the size by the output scale.
     pub fn image(&mut self, name: &str, width: u16, height: u16) -> Option<Raster> {
+        self.image_ref(name, width, height).cloned()
+    }
+
+    /// Borrow a cached asset without cloning its pixels. The bar background is
+    /// the largest repeated upload; cloning it on every paint was a full
+    /// framebuffer copy per frame.
+    pub fn image_ref(&mut self, name: &str, width: u16, height: u16) -> Option<&Raster> {
         if width == 0 || height == 0 {
             return None;
         }
 
-        if let Some(cached) = self.cache.get(&(name.to_string(), width, height)) {
-            return Some(cached.clone());
+        let key = (name.to_string(), width, height);
+        if self.cache.contains_key(&key) {
+            if let Some(position) = self.cache_order.iter().position(|entry| entry == &key) {
+                if let Some(entry) = self.cache_order.remove(position) {
+                    self.cache_order.push_back(entry);
+                }
+            }
+        } else {
+            let mut raster = Raster::new(width, height);
+
+            let drawn = self
+                .dir
+                .as_ref()
+                .and_then(|dir| std::fs::read(dir.join(format!("{name}.svg"))).ok())
+                .and_then(|bytes| self.render_svg(name, &bytes, &mut raster).ok());
+
+            if drawn.is_none() {
+                // No asset: draw the shape in code so the WM still has a usable
+                // frame instead of an invisible window.
+                self.draw_fallback(name, &mut raster);
+            }
+
+            self.cache_order.push_back(key.clone());
+            self.cache.insert(key.clone(), raster);
+            while self.cache_order.len() > THEME_CACHE_LIMIT {
+                if let Some(oldest) = self.cache_order.pop_front() {
+                    self.cache.remove(&oldest);
+                }
+            }
         }
 
-        let mut raster = Raster::new(width, height);
-
-        let drawn = self
-            .dir
-            .as_ref()
-            .and_then(|dir| std::fs::read(dir.join(format!("{name}.svg"))).ok())
-            .and_then(|bytes| self.render_svg(name, &bytes, &mut raster).ok());
-
-        if drawn.is_none() {
-            // No asset: draw the shape in code so the WM still has a usable
-            // frame instead of an invisible window.
-            self.draw_fallback(name, &mut raster);
-        }
-
-        // Bound the cache: a user dragging a title bar would otherwise
-        // accumulate one raster per intermediate width.
-        if self.cache.len() > 256 {
-            self.cache.clear();
-        }
-        self.cache
-            .insert((name.to_string(), width, height), raster.clone());
-
-        Some(raster)
+        self.cache.get(&key)
     }
 
     fn render_svg(&mut self, name: &str, bytes: &[u8], raster: &mut Raster) -> Result<()> {
@@ -1032,6 +1051,91 @@ fn corner_offset(edge: f32, radius: f32) -> f32 {
     radius * (1.0 - (1.0 - q.powf(2.65)).powf(1.0 / 2.65))
 }
 
+/// Pixel damage between two rasters. Consecutive changed rows are merged when
+/// their horizontal spans overlap or touch, which keeps a hovered menu row or a
+/// hovering bar item to one upload instead of one request per row.
+pub fn raster_damage(previous: &Raster, current: &Raster) -> Vec<(i32, i32, u16, u16)> {
+    if previous.width != current.width || previous.height != current.height {
+        return if current.width > 0 && current.height > 0 {
+            vec![(0, 0, current.width, current.height)]
+        } else {
+            Vec::new()
+        };
+    }
+    if previous.data == current.data {
+        return Vec::new();
+    }
+    let width = usize::from(current.width);
+    let mut out: Vec<(i32, i32, u16, u16)> = Vec::new();
+    let mut open: Option<(usize, usize, usize, usize)> = None;
+
+    for y in 0..usize::from(current.height) {
+        let start = y * width * 4;
+        let end = start + width * 4;
+        let old = &previous.data[start..end];
+        let new = &current.data[start..end];
+        let mut first = None;
+        let mut last = 0usize;
+        for x in 0..width {
+            let at = x * 4;
+            if old[at..at + 4] != new[at..at + 4] {
+                first.get_or_insert(x);
+                last = x;
+            }
+        }
+        let Some(first) = first else {
+            if let Some(run) = open.take() {
+                out.push((
+                    run.0 as i32,
+                    run.1 as i32,
+                    (run.2 - run.0 + 1) as u16,
+                    (run.3 - run.1 + 1) as u16,
+                ));
+            }
+            continue;
+        };
+        match &mut open {
+            Some(run)
+                if y == run.1 + run.3 - run.1 + 1 && first <= run.2 + 1 && last + 1 >= run.0 =>
+            {
+                run.0 = run.0.min(first);
+                run.2 = run.2.max(last);
+                run.3 = y;
+            }
+            _ => {
+                if let Some(run) = open.take() {
+                    out.push((
+                        run.0 as i32,
+                        run.1 as i32,
+                        (run.2 - run.0 + 1) as u16,
+                        (run.3 - run.1 + 1) as u16,
+                    ));
+                }
+                open = Some((first, y, last, y));
+            }
+        }
+    }
+    if let Some(run) = open {
+        out.push((
+            run.0 as i32,
+            run.1 as i32,
+            (run.2 - run.0 + 1) as u16,
+            (run.3 - run.1 + 1) as u16,
+        ));
+    }
+    out
+}
+
+/// Copy a tight RGBA rectangle out of a larger raster for a partial upload.
+pub fn raster_region(raster: &Raster, x: i32, y: i32, width: u16, height: u16) -> Vec<u8> {
+    let mut data = Vec::with_capacity(usize::from(width) * usize::from(height) * 4);
+    for row in 0..usize::from(height) {
+        let source = ((y as usize + row) * usize::from(raster.width) + x as usize) * 4;
+        data.extend_from_slice(&raster.data[source..source + usize::from(width) * 4]);
+    }
+    data
+}
+
 /// A rectangle with superellipse corners of a fixed radius. Unlike
 /// [`squircle_rect`] this keeps straight edges, so wide menu rows and bars do
 /// not turn into ovals.
@@ -1222,5 +1326,94 @@ mod tests {
         assert_eq!(pixel, [1, 2, 3, 255]);
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn damage_merges_changed_rows_and_extracts_them() {
+        let before = Raster::new(8, 4);
+        let mut after = before.clone();
+        for y in 1..3 {
+            for x in 2..4 {
+                let at = (y * 8 + x) * 4;
+                after.data[at..at + 4].copy_from_slice(&[255, 0, 0, 255]);
+            }
+        }
+
+        let damage = raster_damage(&before, &after);
+        assert_eq!(damage, vec![(2, 1, 2, 2)]);
+
+        let region = raster_region(&after, 2, 1, 2, 2);
+        assert_eq!(region, [255, 0, 0, 255].repeat(4));
+    }
+
+    #[test]
+    fn damage_is_empty_for_identical_rasters() {
+        let raster = Raster::new(5, 3);
+        assert!(raster_damage(&raster, &raster.clone()).is_empty());
+    }
+
+    #[test]
+    fn damage_covers_every_changed_pixel() {
+        // Deterministic pseudo-random content: scroll-like frames change most
+        // rows, with different horizontal spans per row.
+        let width = 37u16;
+        let height = 29u16;
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut before = Raster::new(width, height);
+        for (index, byte) in before.data.iter_mut().enumerate() {
+            *byte = (index as u8).wrapping_mul(31).wrapping_add(7);
+        }
+        let mut after = before.clone();
+        for y in 0..height {
+            let left = (next() % u64::from(width)) as usize;
+            let right = left + (next() % u64::from(width - left as u16)) as usize;
+            for x in left..=right.min(usize::from(width) - 1) {
+                let at = (usize::from(y) * usize::from(width) + x) * 4;
+                let value = next() as u8;
+                after.data[at..at + 4].copy_from_slice(&[
+                    value,
+                    value.wrapping_add(1),
+                    value.wrapping_add(2),
+                    255,
+                ]);
+            }
+        }
+
+        let damage = raster_damage(&before, &after);
+        let mut covered = vec![false; usize::from(width) * usize::from(height)];
+        for (x, y, w, h) in &damage {
+            for row in 0..usize::from(*h) {
+                for col in 0..usize::from(*w) {
+                    covered[(*y as usize + row) * usize::from(width) + *x as usize + col] = true;
+                }
+            }
+            let region = raster_region(&after, *x, *y, *w, *h);
+            assert_eq!(region.len(), usize::from(*w) * usize::from(*h) * 4);
+        }
+        for y in 0..usize::from(height) {
+            for x in 0..usize::from(width) {
+                let at = (y * usize::from(width) + x) * 4;
+                if before.data[at..at + 4] != after.data[at..at + 4] {
+                    assert!(
+                        covered[y * usize::from(width) + x],
+                        "changed pixel {x},{y} not covered"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn damage_is_full_when_the_size_changes() {
+        let before = Raster::new(4, 4);
+        let after = Raster::new(6, 2);
+        assert_eq!(raster_damage(&before, &after), vec![(0, 0, 6, 2)]);
+        assert!(raster_damage(&after, &Raster::new(0, 0)).is_empty());
     }
 }
