@@ -3000,6 +3000,11 @@ struct StatusModule {
     wifi: bool,
     bluetooth: bool,
     bluetooth_on: bool,
+    /// Wi-Fi and Bluetooth come and go on the scale of a setting being
+    /// toggled, not a frame. Probing `/sys` on every loop iteration used to
+    /// cost more than the rest of the bar tick put together; twice a second is
+    /// still quicker than the eye can press a switch.
+    last: Instant,
 }
 
 impl StatusModule {
@@ -3008,6 +3013,7 @@ impl StatusModule {
             wifi: detect_wifi(),
             bluetooth: detect_bluetooth(),
             bluetooth_on: bluetooth_enabled(),
+            last: Instant::now(),
         }
     }
 }
@@ -3092,6 +3098,10 @@ impl Module for StatusModule {
     }
 
     fn update(&mut self, _now: SystemTime) -> bool {
+        if self.last.elapsed() < Duration::from_secs(2) {
+            return false;
+        }
+        self.last = Instant::now();
         let wifi = detect_wifi();
         let bluetooth = detect_bluetooth();
         let bluetooth_on = bluetooth_enabled();
@@ -3389,7 +3399,7 @@ impl Module for EthernetModule {
     }
 
     fn update(&mut self, _now: SystemTime) -> bool {
-        if self.last.elapsed() < Duration::from_secs(1) {
+        if self.last.elapsed() < Duration::from_secs(2) {
             return false;
         }
         self.last = Instant::now();
@@ -3542,7 +3552,15 @@ impl Module for SoundModule {
     }
 
     fn update(&mut self, _now: SystemTime) -> bool {
-        if self.last.elapsed() < Duration::from_secs(1) {
+        // Without a mixer to talk to, asking `pactl` twice a second forks two
+        // processes forever and learns nothing. While the module is
+        // unavailable it retries slowly instead.
+        let interval = if self.available {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(15)
+        };
+        if self.last.elapsed() < interval {
             return false;
         }
         self.last = Instant::now();
@@ -3760,15 +3778,50 @@ impl Module for DockBarModule {
 struct ClockModule {
     last: String,
     format: String,
+    /// The finest time unit the format can display, in seconds: `strftime` is
+    /// only rerun when that unit rolls over. The default `%a %d %b %H:%M` can
+    /// only change once a minute, so it is formatted once a minute instead of
+    /// once per loop iteration.
+    granularity: u64,
+    /// The unit the last format belongs to, as epoch seconds divided by
+    /// `granularity`.
+    slot: Option<u64>,
 }
 
 impl ClockModule {
     fn new(options: Option<&toml::Value>) -> Self {
+        let format = clock_format(options);
         Self {
             last: String::new(),
-            format: clock_format(options),
+            granularity: clock_granularity(&format),
+            format,
+            slot: None,
         }
     }
+}
+
+/// The finest unit `format` can display, in seconds.
+///
+/// An unrecognised conversion is treated as per-second, which is only ever
+/// slower than it needs to be.
+fn clock_granularity(format: &str) -> u64 {
+    let mut has_hour = false;
+    let mut chars = format.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            continue;
+        }
+        match chars.next() {
+            // `%T` and `%r` carry seconds, `%R` does not.
+            Some('S' | 's' | 'T' | 'r') => return 1,
+            Some('M' | 'R' | 'H' | 'I' | 'p' | 'P' | 'l' | 'k') => has_hour = true,
+            // Anything else, `%` included, is not a time field this can reason
+            // about; keep the conservative cadence.
+            Some(_) => {}
+            None => {}
+        }
+    }
+    if has_hour { 60 } else { 3600 }
 }
 
 impl Module for ClockModule {
@@ -3809,6 +3862,25 @@ impl Module for ClockModule {
     }
 
     fn update(&mut self, _now: SystemTime) -> bool {
+        let seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let slot = seconds / self.granularity;
+        if self.slot == Some(slot) {
+            return false;
+        }
+        // The first update fills the slot; the clock was formatted when the
+        // module was created.
+        if self.slot.is_none() {
+            self.slot = Some(slot);
+            if self.last.is_empty() {
+                self.last = current_clock(&self.format);
+                return true;
+            }
+            return false;
+        }
+        self.slot = Some(slot);
         let now = current_clock(&self.format);
         if now != self.last {
             self.last = now;
