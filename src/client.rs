@@ -2,7 +2,8 @@
 
 use crate::config::Button;
 use maverick_ui::theme::Raster;
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, Window};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, GetPropertyReply, Window};
+use x11rb::rust_connection::RustConnection as X11Connection;
 
 use crate::x11::X11;
 
@@ -133,8 +134,11 @@ pub struct BaseKey {
 /// those frames skip the Shape request entirely.
 #[derive(Debug, Default, Clone)]
 pub struct DecorCache {
-    /// `(width, height, radius)` the frame window was last shaped for.
-    pub shape: Option<(u16, u16, u16)>,
+    /// `(width, height, radius, background pixel)` the frame window was last
+    /// shaped and given a background for. The background is what the server
+    /// fills newly exposed border pixels with, so a theme reload has to
+    /// re-send it.
+    pub shape: Option<(u16, u16, u16, u32)>,
     /// Strip pixels last uploaded, used as the damage baseline.
     pub strip: Option<Raster>,
     /// Geometry and focus the static edges were last painted for. A frame
@@ -201,6 +205,12 @@ pub struct Client {
     /// Used only for [`crate::decor::DecorMetrics::scaled`] and the frame
     /// extents, which are the two things the WM actually draws or measures.
     pub decoration_scale: f64,
+    /// Whether the window publishes `_NET_WM_SYNC_REQUEST_COUNTER`.
+    ///
+    /// Read once when the window is managed. A layout pass used to ask the
+    /// server again for every geometry change, which is a round trip in the
+    /// middle of a resize or a maximise.
+    pub syncs: bool,
     /// Stacking position, higher is on top. Kept because the X stacking order is
     /// the source of truth but the layout needs a stable order too.
     pub stack: u64,
@@ -208,17 +218,80 @@ pub struct Client {
 
 impl Client {
     pub fn new(x11: &X11, window: Window) -> Self {
-        let title = x11
-            .get_string(window, x11.atoms.net_wm_name)
-            .or_else(|| x11.get_string(window, AtomEnum::WM_NAME.into()))
+        // Every property below is read from the same window, and a round trip
+        // to the server costs more than all of the parsing put together. The
+        // requests go out as one batch and the replies are collected in order,
+        // so mapping a window waits for the server once instead of seven times.
+        let name_cookie =
+            x11.conn
+                .get_property(false, window, x11.atoms.net_wm_name, AtomEnum::ANY, 0, 4096);
+        let wm_name_cookie = x11.conn.get_property(
+            false,
+            window,
+            u32::from(AtomEnum::WM_NAME),
+            AtomEnum::ANY,
+            0,
+            4096,
+        );
+        let class_cookie =
+            x11.conn
+                .get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256);
+        let kind_cookie = x11.conn.get_property(
+            false,
+            window,
+            x11.atoms.net_wm_window_type,
+            AtomEnum::ANY,
+            0,
+            1024,
+        );
+        let hints_cookie = x11.conn.get_property(
+            false,
+            window,
+            u32::from(AtomEnum::WM_NORMAL_HINTS),
+            AtomEnum::ANY,
+            0,
+            1024,
+        );
+        let motif_cookie = x11.conn.get_property(
+            false,
+            window,
+            x11.atoms.motif_wm_hints,
+            AtomEnum::ANY,
+            0,
+            1024,
+        );
+        let transient_cookie = x11.conn.get_property(
+            false,
+            window,
+            AtomEnum::WM_TRANSIENT_FOR,
+            AtomEnum::WINDOW,
+            0,
+            1,
+        );
+        let sync_cookie = x11.conn.get_property(
+            false,
+            window,
+            x11.atoms.net_wm_sync_request_counter,
+            AtomEnum::ANY,
+            0,
+            1024,
+        );
+
+        let name = property_value(name_cookie);
+        let wm_name = property_value(wm_name_cookie);
+        let title = name
+            .filter(|value| !value.is_empty())
+            .or(wm_name)
             .unwrap_or_default();
 
-        let (instance, class) = read_class(x11, window);
-
-        let kind = read_kind(x11, window);
-        let hints = read_size_hints(x11, window);
-        let decorated = !read_motif_undecorated(x11, window);
-        let transient_for = read_transient(x11, window);
+        let (instance, class) = parse_class(class_cookie);
+        let kind = parse_kind(x11, property_cardinals(kind_cookie));
+        let hints = parse_size_hints(property_cardinals(hints_cookie));
+        let decorated = !parse_motif_undecorated(property_cardinals(motif_cookie));
+        let transient_for =
+            property_cardinals(transient_cookie).and_then(|values| values.first().copied());
+        // Recorded here so a later layout pass does not have to ask again.
+        let syncs = property_cardinals(sync_cookie).is_some_and(|values| !values.is_empty());
 
         Self {
             window,
@@ -248,6 +321,7 @@ impl Client {
             hints,
             decoration_scale: 1.0,
             stack: 0,
+            syncs,
         }
     }
 
@@ -263,13 +337,38 @@ impl Client {
     }
 }
 
-fn read_class(x11: &X11, window: Window) -> (String, String) {
-    let Some(reply) = x11
-        .conn
-        .get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
-        .ok()
-        .and_then(|cookie| cookie.reply().ok())
-    else {
+/// A property's bytes, or `None` when it is absent or empty.
+fn property_value(
+    cookie: std::result::Result<
+        x11rb::cookie::Cookie<'_, X11Connection, GetPropertyReply>,
+        x11rb::errors::ConnectionError,
+    >,
+) -> Option<String> {
+    let reply = cookie.ok()?.reply().ok()?;
+    if reply.value.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&reply.value).into_owned())
+}
+
+/// A property's 32-bit values, or `None` when it is absent.
+fn property_cardinals(
+    cookie: std::result::Result<
+        x11rb::cookie::Cookie<'_, X11Connection, GetPropertyReply>,
+        x11rb::errors::ConnectionError,
+    >,
+) -> Option<Vec<u32>> {
+    let reply = cookie.ok()?.reply().ok()?;
+    Some(reply.value32()?.collect())
+}
+
+fn parse_class(
+    cookie: std::result::Result<
+        x11rb::cookie::Cookie<'_, X11Connection, GetPropertyReply>,
+        x11rb::errors::ConnectionError,
+    >,
+) -> (String, String) {
+    let Some(reply) = cookie.ok().and_then(|cookie| cookie.reply().ok()) else {
         return (String::new(), String::new());
     };
 
@@ -285,8 +384,8 @@ fn read_class(x11: &X11, window: Window) -> (String, String) {
     (instance.unwrap_or_default(), class.unwrap_or_default())
 }
 
-fn read_kind(x11: &X11, window: Window) -> Kind {
-    let Some(atoms) = x11.get_cardinals(window, x11.atoms.net_wm_window_type) else {
+fn parse_kind(x11: &X11, atoms: Option<Vec<u32>>) -> Kind {
+    let Some(atoms) = atoms else {
         return Kind::Normal;
     };
 
@@ -322,8 +421,8 @@ fn read_kind(x11: &X11, window: Window) -> Kind {
 }
 
 /// `WM_NORMAL_HINTS`, the ICCCM size hint structure.
-fn read_size_hints(x11: &X11, window: Window) -> SizeHints {
-    let Some(values) = x11.get_cardinals(window, AtomEnum::WM_NORMAL_HINTS.into()) else {
+fn parse_size_hints(values: Option<Vec<u32>>) -> SizeHints {
+    let Some(values) = values else {
         return SizeHints::default();
     };
     if values.len() < 18 {
@@ -368,8 +467,8 @@ fn read_size_hints(x11: &X11, window: Window) -> SizeHints {
 
 /// `_MOTIF_WM_HINTS` decoration flag, which is how GTK and Qt ask for
 /// client-side decorations.
-fn read_motif_undecorated(x11: &X11, window: Window) -> bool {
-    let Some(values) = x11.get_cardinals(window, x11.atoms.motif_wm_hints) else {
+fn parse_motif_undecorated(values: Option<Vec<u32>>) -> bool {
+    let Some(values) = values else {
         return false;
     };
     if values.len() < 3 {
@@ -381,21 +480,4 @@ fn read_motif_undecorated(x11: &X11, window: Window) -> bool {
     let decorations = values[2];
 
     flags & MWM_HINTS_DECORATIONS != 0 && decorations == 0
-}
-
-fn read_transient(x11: &X11, window: Window) -> Option<Window> {
-    let reply = x11
-        .conn
-        .get_property(
-            false,
-            window,
-            AtomEnum::WM_TRANSIENT_FOR,
-            AtomEnum::WINDOW,
-            0,
-            1,
-        )
-        .ok()?
-        .reply()
-        .ok()?;
-    reply.value32()?.next()
 }

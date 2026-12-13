@@ -144,6 +144,12 @@ pub struct Wm {
     /// Last time a decoration was redrawn. Cached strips are dropped after a
     /// short idle period so a dozen windows do not pin a title raster each.
     decor_activity: Instant,
+    /// When the last animation frame was drawn, so a burst of events cannot
+    /// redraw faster than the display.
+    last_animation_frame: Instant,
+    /// How many animations were running on the previous pass. An animation that
+    /// starts or ends draws immediately instead of waiting for the deadline.
+    last_animation_count: usize,
     /// Root background, per output and workspace.
     wallpaper: crate::wallpaper::WallpaperState,
     caffeine: crate::caffeine::Caffeine,
@@ -376,6 +382,8 @@ impl Wm {
             deferred_pulses: Vec::new(),
             decor_hover: None,
             decor_activity: Instant::now(),
+            last_animation_frame: Instant::now(),
+            last_animation_count: 0,
             wallpaper: crate::wallpaper::WallpaperState::default(),
             caffeine: crate::caffeine::Caffeine::default(),
             arrange_pending: false,
@@ -528,6 +536,8 @@ impl Wm {
         // not input latency; the old fixed 200 ms sleep added up to 200 ms to
         // every key and pointer event.
         const TICK_MS: libc::c_int = 1000;
+        // One display frame at 60 Hz: the fastest any animation is redrawn.
+        const FRAME_INTERVAL: Duration = Duration::from_micros(16_666);
         let frame_stats = std::env::var_os("MAVERICK_FRAME_STATS").is_some();
         let mut last_stats = Instant::now();
 
@@ -566,45 +576,69 @@ impl Wm {
                 }
             }
 
-            if let Some((window, _, started)) = self.decor_flash {
-                if started.elapsed() < Duration::from_millis(360) {
-                    self.redraw_decoration(window);
-                } else {
-                    self.decor_flash = None;
-                    self.redraw_decoration(window);
-                }
+            // Every animation is redrawn at most once per display frame. A
+            // redraw uploads pixels, and an upload can wake the loop with the
+            // server's completion event; without this deadline each of those
+            // wakeups drew another frame, which turned a pulse into a loop that
+            // redrew as fast as the server answered.
+            let bar_animating = self.bars.iter().any(Bar::animation_active)
+                || self.docks.iter().any(Dock::animation_active);
+            let decor_animating = self.decor_flash.is_some()
+                || !self.window_pulses.is_empty()
+                || !self.ghosts.is_empty();
+            let animating = bar_animating || decor_animating;
+            let animation_count = self.ghosts.len()
+                + self.window_pulses.len()
+                + usize::from(self.decor_flash.is_some());
+            let animation_started = animation_count != self.last_animation_count;
+            self.last_animation_count = animation_count;
+            let frame_due =
+                animation_started || self.last_animation_frame.elapsed() >= FRAME_INTERVAL;
+            if animating && frame_due {
+                self.last_animation_frame = Instant::now();
             }
 
-            let active_pulses: Vec<Window> = self
-                .window_pulses
-                .iter()
-                .filter(|pulse| {
-                    pulse.started.elapsed() < pulse.duration
-                        && self
-                            .clients
-                            .iter()
-                            .any(|client| client.window == pulse.window)
-                })
-                .map(|pulse| pulse.window)
-                .collect();
-            for window in active_pulses {
-                self.redraw_decoration(window);
-            }
-            let expired_pulses: Vec<Window> = self
-                .window_pulses
-                .iter()
-                .filter(|pulse| pulse.started.elapsed() >= pulse.duration)
-                .map(|pulse| pulse.window)
-                .collect();
-            self.window_pulses
-                .retain(|pulse| pulse.started.elapsed() < pulse.duration);
-            for window in expired_pulses {
-                if self.clients.iter().any(|client| client.window == window) {
+            if decor_animating && frame_due {
+                if let Some((window, _, started)) = self.decor_flash {
+                    if started.elapsed() < Duration::from_millis(360) {
+                        self.redraw_decoration(window);
+                    } else {
+                        self.decor_flash = None;
+                        self.redraw_decoration(window);
+                    }
+                }
+
+                let active_pulses: Vec<Window> = self
+                    .window_pulses
+                    .iter()
+                    .filter(|pulse| {
+                        pulse.started.elapsed() < pulse.duration
+                            && self
+                                .clients
+                                .iter()
+                                .any(|client| client.window == pulse.window)
+                    })
+                    .map(|pulse| pulse.window)
+                    .collect();
+                for window in active_pulses {
                     self.redraw_decoration(window);
                 }
-            }
+                let expired_pulses: Vec<Window> = self
+                    .window_pulses
+                    .iter()
+                    .filter(|pulse| pulse.started.elapsed() >= pulse.duration)
+                    .map(|pulse| pulse.window)
+                    .collect();
+                self.window_pulses
+                    .retain(|pulse| pulse.started.elapsed() < pulse.duration);
+                for window in expired_pulses {
+                    if self.clients.iter().any(|client| client.window == window) {
+                        self.redraw_decoration(window);
+                    }
+                }
 
-            self.update_ghosts();
+                self.update_ghosts();
+            }
 
             // Damage baselines are only useful while a decoration is being
             // animated or hovered. After a quiet second, release them: a
@@ -625,7 +659,7 @@ impl Wm {
 
             let mut bars = std::mem::take(&mut self.bars);
             for bar in &mut bars {
-                if let Err(err) = bar.tick(self) {
+                if let Err(err) = bar.tick(self, frame_due) {
                     tracing::warn!(%err, "bar update failed");
                 }
             }
@@ -635,7 +669,7 @@ impl Wm {
 
             let mut docks = std::mem::take(&mut self.docks);
             for dock in &mut docks {
-                if let Err(err) = dock.tick(self) {
+                if let Err(err) = dock.tick(self, frame_due) {
                     tracing::warn!(%err, "dock update failed");
                 }
             }
@@ -662,14 +696,18 @@ impl Wm {
             let decor_animating = self
                 .decor_flash
                 .is_some_and(|(_, _, started)| started.elapsed() < Duration::from_millis(360));
-            let timeout = if self.bars.iter().any(Bar::animation_active)
+            let redrawing = self.bars.iter().any(Bar::animation_active)
                 || self.docks.iter().any(Dock::animation_active)
-                || waiting_sync
                 || decor_animating
                 || !self.window_pulses.is_empty()
-                || !self.ghosts.is_empty()
-            {
-                16
+                || !self.ghosts.is_empty();
+            let timeout = if redrawing || waiting_sync {
+                // Sleep until the next frame is due rather than for a flat
+                // "about one frame": a timeout a fraction shorter than the
+                // frame interval woke one millisecond early, the deadline check
+                // then skipped the frame, and the animation ran at half rate.
+                let due = FRAME_INTERVAL.saturating_sub(self.last_animation_frame.elapsed());
+                libc::c_int::try_from(due.as_millis().clamp(1, 16)).unwrap_or(16)
             } else {
                 TICK_MS
             };
@@ -914,7 +952,11 @@ impl Wm {
             return Ok(());
         }
 
-        let attributes = self.x11.conn.get_window_attributes(window)?.reply()?;
+        // Both answers are needed before anything else happens, and the server
+        // answers them in order: one round trip instead of two.
+        let attributes_cookie = self.x11.conn.get_window_attributes(window)?;
+        let geometry_cookie = self.x11.conn.get_geometry(window)?;
+        let attributes = attributes_cookie.reply()?;
         if attributes.override_redirect {
             tracing::debug!(window, "override redirect, not managed");
             return Ok(());
@@ -926,7 +968,7 @@ impl Wm {
 
         tracing::debug!(window, "managing");
 
-        let geometry = self.x11.conn.get_geometry(window)?.reply()?;
+        let geometry = geometry_cookie.reply()?;
 
         let mut client = Client::new(&self.x11, window);
         client.x = geometry.x;
@@ -1300,15 +1342,15 @@ impl Wm {
             override_redirect: false,
         };
 
-        self.x11
-            .conn
-            .send_event(
-                false,
-                client.window,
-                x11rb::protocol::xproto::EventMask::STRUCTURE_NOTIFY,
-                event,
-            )?
-            .check()?;
+        // Fire and forget: the reply carries no information the WM acts on, and
+        // waiting for it put a round trip in the middle of every managed
+        // window.
+        self.x11.conn.send_event(
+            false,
+            client.window,
+            x11rb::protocol::xproto::EventMask::STRUCTURE_NOTIFY,
+            event,
+        )?;
 
         Ok(())
     }
@@ -2167,11 +2209,9 @@ impl Wm {
         // Ask the client to finish drawing before the resize lands. The frame is
         // moved first so the client's own configure arrives at the new position,
         // then the client is told the size it should reach, then the resize is
-        // applied when it answers.
-        let supports_sync = self
-            .x11
-            .get_cardinals(client, self.x11.atoms.net_wm_sync_request_counter)
-            .is_some();
+        // applied when it answers. Whether the window has a counter was recorded
+        // when it was managed, so this does not cost a round trip per placement.
+        let supports_sync = self.clients[index].syncs;
 
         // Maximise/fullscreen is a discrete command, not a live resize: waiting
         // for the client's sync counter here lets a slow client hold the window
@@ -3164,6 +3204,11 @@ impl Wm {
             Event::SyncAlarmNotify(event) => {
                 self.handle_sync_alarm(event.alarm);
             }
+            Event::ShmCompletion(event) => {
+                // The server has finished reading this segment: it may be
+                // refilled without a round trip.
+                self.x11.release_shm_segment(event.shmseg);
+            }
             Event::MappingNotify(_) => {
                 // Keyboard layout changed: the keycode for a keysym is no
                 // longer what the bindings were grabbed with.
@@ -3486,7 +3531,11 @@ impl Wm {
                 let repaint_result = {
                     let mut failure = None;
                     for bar in &mut bars {
-                        if let Err(err) = bar.paint(self) {
+                        // A keystroke only ever changes the launcher's own
+                        // surface; repainting the bar, the cascade and the
+                        // calendar alongside it rebuilt a full bar raster for
+                        // nothing.
+                        if let Err(err) = bar.paint_launcher(self) {
                             failure = Some(err);
                         }
                     }

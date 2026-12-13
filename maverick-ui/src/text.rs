@@ -17,7 +17,7 @@ use std::rc::Rc;
 use anyhow::{Result, anyhow};
 use fontdue::{Font, FontSettings};
 
-use crate::theme::{Raster, Rgba};
+use crate::theme::{Raster, Rgba, div255};
 
 const GLYPH_CACHE_BUDGET: usize = 8 * 1024 * 1024;
 
@@ -296,6 +296,10 @@ impl TextEngine {
         let mut pen = x;
         let width = i32::from(raster.width);
         let height = i32::from(raster.height);
+        // The premultiplied source for every coverage value, computed once per
+        // draw call instead of per glyph pixel. Text is the largest source of
+        // blended pixels on the bar, the launcher and the title strips.
+        let brush = Brush::new(colour);
 
         for ch in text.chars() {
             let glyph = self.glyph(bold, ch, px);
@@ -304,30 +308,82 @@ impl TextEngine {
             let left = pen.round() as i32 + metrics.xmin;
             let top = baseline_y.round() as i32 - metrics.height as i32 - metrics.ymin;
 
+            // Clip the columns once: the loop below then indexes a row of the
+            // destination without a per-pixel bounds test.
+            let start = (-left).max(0) as usize;
+            let end = ((width - left).min(metrics.width as i32)).max(0) as usize;
+
             for row in 0..metrics.height {
                 let y = top + row as i32;
-                if y < 0 || y >= height {
+                if y < 0 || y >= height || start >= end {
                     continue;
                 }
 
-                for col in 0..metrics.width {
-                    let x = left + col as i32;
-                    if x < 0 || x >= width {
-                        continue;
-                    }
+                let coverage = &glyph.coverage[row * metrics.width + start..];
+                let dst_row = (y as usize * width as usize + left as usize + start) * 4;
 
-                    let alpha = glyph.coverage[row * metrics.width + col];
+                for (col, &alpha) in coverage.iter().take(end - start).enumerate() {
                     if alpha == 0 {
                         continue;
                     }
-
-                    let offset = ((y * width + x) * 4) as usize;
-                    blend(raster, offset, colour, alpha);
+                    brush.blend(&mut raster.data, dst_row + col * 4, alpha);
                 }
             }
 
             pen += metrics.advance_width;
         }
+    }
+}
+
+/// A colour premultiplied by every possible glyph coverage.
+///
+/// Glyph pixels carry an 8-bit coverage value, so the source-over operands come
+/// from a 256-entry table rather than from four multiplications and divisions
+/// per pixel.
+struct Brush {
+    alpha: [u8; 256],
+    red: [u8; 256],
+    green: [u8; 256],
+    blue: [u8; 256],
+}
+
+impl Brush {
+    fn new(colour: Rgba) -> Self {
+        let mut brush = Self {
+            alpha: [0; 256],
+            red: [0; 256],
+            green: [0; 256],
+            blue: [0; 256],
+        };
+        for coverage in 0..=255u32 {
+            let alpha = div255(u32::from(colour.a) * coverage);
+            let index = coverage as usize;
+            brush.alpha[index] = alpha as u8;
+            brush.red[index] = div255(u32::from(colour.r) * alpha) as u8;
+            brush.green[index] = div255(u32::from(colour.g) * alpha) as u8;
+            brush.blue[index] = div255(u32::from(colour.b) * alpha) as u8;
+        }
+        brush
+    }
+
+    #[inline]
+    fn blend(&self, data: &mut [u8], offset: usize, coverage: u8) {
+        let src_a = u32::from(self.alpha[usize::from(coverage)]);
+        if src_a == 0 {
+            return;
+        }
+        let inv = 255 - src_a;
+
+        data[offset] = (u32::from(self.red[usize::from(coverage)])
+            + div255(u32::from(data[offset]) * inv))
+        .min(255) as u8;
+        data[offset + 1] = (u32::from(self.green[usize::from(coverage)])
+            + div255(u32::from(data[offset + 1]) * inv))
+        .min(255) as u8;
+        data[offset + 2] = (u32::from(self.blue[usize::from(coverage)])
+            + div255(u32::from(data[offset + 2]) * inv))
+        .min(255) as u8;
+        data[offset + 3] = (src_a + div255(u32::from(data[offset + 3]) * inv)).min(255) as u8;
     }
 }
 
@@ -358,29 +414,9 @@ fn composite(raster: &mut Raster, target: usize, source: &[u8]) {
     let inv = 255 - alpha;
     for (channel, source_channel) in source.iter().take(3).enumerate() {
         raster.data[target + channel] = (u32::from(*source_channel)
-            + u32::from(raster.data[target + channel]) * inv / 255)
-            .min(255) as u8;
+            + div255(u32::from(raster.data[target + channel]) * inv))
+        .min(255) as u8;
     }
     raster.data[target + 3] =
-        (alpha + u32::from(raster.data[target + 3]) * inv / 255).min(255) as u8;
-}
-
-/// Source-over composite of `colour` with extra `coverage`, onto premultiplied
-/// destination bytes.
-fn blend(raster: &mut Raster, offset: usize, colour: Rgba, coverage: u8) {
-    let src_a = (u32::from(colour.a) * u32::from(coverage)) / 255;
-    if src_a == 0 {
-        return;
-    }
-
-    let inv = 255 - src_a;
-    let sr = u32::from(colour.r) * src_a / 255;
-    let sg = u32::from(colour.g) * src_a / 255;
-    let sb = u32::from(colour.b) * src_a / 255;
-
-    let data = &mut raster.data;
-    data[offset] = ((sr + u32::from(data[offset]) * inv / 255).min(255)) as u8;
-    data[offset + 1] = ((sg + u32::from(data[offset + 1]) * inv / 255).min(255)) as u8;
-    data[offset + 2] = ((sb + u32::from(data[offset + 2]) * inv / 255).min(255)) as u8;
-    data[offset + 3] = ((src_a + u32::from(data[offset + 3]) * inv / 255).min(255)) as u8;
+        (alpha + div255(u32::from(raster.data[target + 3]) * inv)).min(255) as u8;
 }

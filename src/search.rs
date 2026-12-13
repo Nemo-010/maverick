@@ -19,17 +19,86 @@ use crate::translit;
 ///
 /// An empty query keeps the index order, which is how the launcher shows all
 /// applications before the user starts typing.
+///
+/// The launcher prepares the index once and calls [`rank_prepared`]; this is
+/// the convenience form for tests, which only look at a handful of entries.
+#[cfg(test)]
 pub fn rank(entries: &[DesktopEntry], query: &str) -> Vec<usize> {
+    let prepared = prepare(entries);
+    rank_prepared(&prepared, query)
+}
+
+/// The parts of an entry the ranking compares, lowercased and folded once.
+///
+/// Every field here depends only on the entry, so the launcher builds this when
+/// it loads the index and each keystroke then ranks without allocating per
+/// entry. The words are the fuzzy-matching candidates: a long display name
+/// ("GNU Image Manipulation Program") would exceed the distance budget even
+/// when one word inside it is a near-exact hit.
+#[derive(Debug, Clone)]
+pub struct Prepared {
+    name: String,
+    id: String,
+    executable: String,
+    name_folded: String,
+    id_folded: String,
+    executable_folded: String,
+    words: Vec<String>,
+}
+
+/// Precompute the comparison fields for every entry.
+pub fn prepare(entries: &[DesktopEntry]) -> Vec<Prepared> {
+    entries.iter().map(Prepared::new).collect()
+}
+
+impl Prepared {
+    fn new(entry: &DesktopEntry) -> Self {
+        let name = entry.name.to_lowercase();
+        let id = entry.id.to_lowercase();
+        let executable = entry.executable.to_lowercase();
+        let name_folded = translit::fold(&name);
+        let id_folded = translit::fold(&id);
+        let executable_folded = translit::fold(&executable);
+
+        let mut words = Vec::new();
+        for field in [
+            name.as_str(),
+            name_folded.as_str(),
+            id.as_str(),
+            executable.as_str(),
+        ] {
+            words.extend(
+                field
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|word| !word.is_empty())
+                    .map(str::to_string),
+            );
+        }
+
+        Self {
+            name,
+            id,
+            executable,
+            name_folded,
+            id_folded,
+            executable_folded,
+            words,
+        }
+    }
+}
+
+/// [`rank`] over an already prepared index.
+pub fn rank_prepared(prepared: &[Prepared], query: &str) -> Vec<usize> {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
-        return (0..entries.len()).collect();
+        return (0..prepared.len()).collect();
     }
 
-    let mut ranked: Vec<(i64, String, usize)> = entries
+    let mut ranked: Vec<(i64, &str, usize)> = prepared
         .iter()
         .enumerate()
         .filter_map(|(index, entry)| {
-            score(entry, &query).map(|score| (score, entry.name.to_lowercase(), index))
+            score_prepared(entry, &query).map(|score| (score, entry.name.as_str(), index))
         })
         .collect();
 
@@ -49,7 +118,13 @@ pub fn rank(entries: &[DesktopEntry], query: &str) -> Vec<usize> {
 /// exact name is best, followed by a name prefix, a word prefix, and a
 /// substring. The id and executable are fallbacks, so they rank below the
 /// displayed name.
+#[cfg(test)]
 pub fn score(entry: &DesktopEntry, query: &str) -> Option<i64> {
+    score_prepared(&Prepared::new(entry), query)
+}
+
+/// [`score`] over an already prepared entry.
+pub fn score_prepared(entry: &Prepared, query: &str) -> Option<i64> {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
         return Some(0);
@@ -59,20 +134,20 @@ pub fn score(entry: &DesktopEntry, query: &str) -> Option<i64> {
     let folded = translit::fold(&query);
     let needles = [query.as_str(), alternate.as_str(), folded.as_str()];
 
-    let name = entry.name.to_lowercase();
-    let id = entry.id.to_lowercase();
-    let executable = entry.executable.to_lowercase();
-    let name_folded = translit::fold(&name);
-    let id_folded = translit::fold(&id);
-    let executable_folded = translit::fold(&executable);
+    let name = entry.name.as_str();
+    let id = entry.id.as_str();
+    let executable = entry.executable.as_str();
+    let name_folded = entry.name_folded.as_str();
+    let id_folded = entry.id_folded.as_str();
+    let executable_folded = entry.executable_folded.as_str();
 
     let fields = [
-        (name.as_str(), 8_000),
-        (name_folded.as_str(), 8_000),
-        (id.as_str(), 6_000),
-        (id_folded.as_str(), 6_000),
-        (executable.as_str(), 5_000),
-        (executable_folded.as_str(), 5_000),
+        (name, 8_000),
+        (name_folded, 8_000),
+        (id, 6_000),
+        (id_folded, 6_000),
+        (executable, 5_000),
+        (executable_folded, 5_000),
     ];
 
     let mut best = None;
@@ -96,31 +171,25 @@ pub fn score(entry: &DesktopEntry, query: &str) -> Option<i64> {
     }
 
     let max_distance = (length / 3).max(2) as i64;
+    // The best score any fuzzy candidate can reach. A direct match at or above
+    // it already decides the entry, so the edit distances are not computed at
+    // all: the answer is the same, and this is what keeps a query like
+    // "firefox" from running Levenshtein over every word of every entry.
+    let fuzzy_ceiling = 3_000 + max_distance * 100;
+    if best.is_some_and(|best| best >= fuzzy_ceiling) {
+        return best;
+    }
+
     let mut candidates: Vec<&str> = Vec::new();
     candidates.extend_from_slice(&[
-        name.as_str(),
-        id.as_str(),
-        executable.as_str(),
-        name_folded.as_str(),
-        id_folded.as_str(),
-        executable_folded.as_str(),
+        name,
+        id,
+        executable,
+        name_folded,
+        id_folded,
+        executable_folded,
     ]);
-
-    // A long display name ("GNU Image Manipulation Program") would exceed the
-    // distance budget even when one word is a near-exact hit, so compare the
-    // query with each word as well.
-    for field in [
-        name.as_str(),
-        name_folded.as_str(),
-        id.as_str(),
-        executable.as_str(),
-    ] {
-        candidates.extend(
-            field
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|word| !word.is_empty()),
-        );
-    }
+    candidates.extend(entry.words.iter().map(String::as_str));
 
     for &needle in &needles {
         if needle.is_empty() {
@@ -282,6 +351,24 @@ mod tests {
             ranked_names(&entries, "fierfox"),
             ["Firefox", "Firefox ESR"]
         );
+    }
+
+    #[test]
+    fn the_prepared_index_ranks_like_the_direct_form() {
+        let entries = [
+            entry("Firefox", "firefox", "firefox"),
+            entry("Firefox ESR", "firefox-esr", "firefox-esr"),
+            entry("Files", "files", "files"),
+            entry("GNU Image Manipulation Program", "gimp", "gimp"),
+        ];
+        let prepared = prepare(&entries);
+        for query in ["", "fi", "firefox", "fierfox", "gimp", "image", "zzz"] {
+            assert_eq!(
+                rank_prepared(&prepared, query),
+                rank(&entries, query),
+                "prepared ranking differs for {query:?}"
+            );
+        }
     }
 
     #[test]
