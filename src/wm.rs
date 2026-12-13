@@ -154,6 +154,11 @@ pub struct Wm {
     /// How many animations were running on the previous pass. An animation that
     /// starts or ends draws immediately instead of waiting for the deadline.
     last_animation_count: usize,
+    /// Network and audio monitors. They are session-wide, not per output, so
+    /// they live here rather than on a bar; a second output reads the same
+    /// state instead of starting a second thread.
+    pub network: Option<crate::network::NetworkHost>,
+    pub sound: Option<crate::sound::SoundHost>,
     /// Root background, per output and workspace.
     wallpaper: crate::wallpaper::WallpaperState,
     caffeine: crate::caffeine::Caffeine,
@@ -397,6 +402,8 @@ impl Wm {
             frame_clock,
             frame_override,
             last_animation_count: 0,
+            network: Some(crate::network::NetworkHost::start()),
+            sound: Some(crate::sound::SoundHost::start()),
             wallpaper: crate::wallpaper::WallpaperState::default(),
             caffeine: crate::caffeine::Caffeine::default(),
             arrange_pending: false,
@@ -3030,6 +3037,19 @@ impl Wm {
                 self.handle_button_press(event);
             }
             Event::ButtonRelease(event) => {
+                // A panel slider drag ends on release, wherever the pointer is.
+                if let Some(index) = self
+                    .bars
+                    .iter()
+                    .position(|bar| bar.panel_window() == Some(event.event))
+                {
+                    let mut bar = self.bars.remove(index);
+                    bar.panel_release();
+                    self.bars.insert(index, bar);
+                    self.x11.flush();
+                    return Ok(());
+                }
+
                 if let Some(index) = self
                     .bars
                     .iter()
@@ -4865,6 +4885,17 @@ impl Wm {
             layout: self.workspaces[self.current_workspace].mode,
             caffeine: self.caffeine.enabled(),
             dock_items,
+            // One mutex read each; the work happened on their own threads.
+            network: self
+                .network
+                .as_ref()
+                .map(|host| host.state())
+                .unwrap_or_default(),
+            sound: self
+                .sound
+                .as_ref()
+                .map(|host| host.state())
+                .unwrap_or_default(),
         }
     }
 }
@@ -4879,6 +4910,10 @@ pub struct BarContext {
     pub layout: LayoutMode,
     pub caffeine: bool,
     pub dock_items: Vec<crate::dock::Item>,
+    /// Network and audio state, gathered on their own threads. A module draws
+    /// from here instead of reading `/sys` or forking a tool itself.
+    pub network: crate::network::NetworkState,
+    pub sound: crate::sound::SoundState,
 }
 
 /// The focused client. Kept on the bar's context so a module can name the
