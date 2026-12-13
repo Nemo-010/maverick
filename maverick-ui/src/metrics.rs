@@ -90,6 +90,9 @@ metrics_group! {
         item_gap: f64 = 8.0,
         /// How far a hover pill extends past its item on each side.
         hover_padding: f64 = 4.0,
+        /// A hovered item's pill radius, as a fraction of the pill's short
+        /// side. `0.5` is a capsule, `0.0` a rectangle.
+        hover_radius: f64 = 0.5,
         /// Gap between an icon and the label beside it.
         icon_label_gap: f64 = 4.0,
         /// Width of one workspace pill before its gap.
@@ -224,7 +227,8 @@ metrics_group! {
         arrow_width: f64 = 16.0,
         /// A level is never narrower than this.
         min_width: f64 = 130.0,
-        /// Corner radius of the selection pill, as a fraction of the row height.
+        /// Corner radius of the selection pill, as a fraction of the row
+        /// height.
         selection_radius: f64 = 0.3,
         /// Inset of the selection pill from the level edge.
         selection_inset: f64 = 1.0,
@@ -351,6 +355,49 @@ metrics_group! {
     }
 }
 
+/// Corner radii in logical pixels, one per surface.
+///
+/// A radius belongs to a surface, not to the desktop: a square bar with a
+/// rounded launcher is a design, not a mistake. Each field is optional, and an
+/// absent one follows `[decorations] corner_radius` — the single value every
+/// surface shared before radii became per-surface, which is why an existing
+/// configuration keeps the look it had. Setting one explicitly (including
+/// `0.0` for a square corner) detaches that surface from the shared value.
+///
+/// The *character* of the corner is not here: that is `roundness`, the
+/// superellipse exponent, and it is shared by every surface because it is the
+/// shape language rather than a per-element size.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Radii {
+    /// The bar window itself. Zero by default: a bar along an edge is usually
+    /// flush with it.
+    pub bar: Option<f64>,
+    /// The launcher, rounded on the edge away from the bar.
+    pub launcher: Option<f64>,
+    /// The month view.
+    pub calendar: Option<f64>,
+    /// A cascade level, rounded on whichever edges are not attached.
+    pub popup: Option<f64>,
+    /// The window picker.
+    pub thumbnail: Option<f64>,
+    /// Window frames.
+    pub frame: Option<f64>,
+}
+
+impl Radii {
+    /// Layer `patch` over these radii: every field it sets wins.
+    pub fn merge(&mut self, patch: &Radii) {
+        let pick = |a: Option<f64>, b: Option<f64>| b.or(a);
+        self.bar = pick(self.bar, patch.bar);
+        self.launcher = pick(self.launcher, patch.launcher);
+        self.calendar = pick(self.calendar, patch.calendar);
+        self.popup = pick(self.popup, patch.popup);
+        self.thumbnail = pick(self.thumbnail, patch.thumbnail);
+        self.frame = pick(self.frame, patch.frame);
+    }
+}
+
 /// The full set of sizes, grouped by the surface they belong to.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -358,6 +405,11 @@ pub struct Metrics {
     /// Distance a text baseline sits below the middle of its line, as a
     /// fraction of the font size. Shared by every label on every surface.
     pub text_baseline: f64,
+    /// The superellipse exponent every rounded corner is drawn and clipped
+    /// with: 2.0 is an ellipse, 2.65 the Meego/N9 curve, higher values squarer.
+    pub roundness: f64,
+    /// Corner radii per surface, in logical pixels.
+    pub radii: Radii,
     pub bar: Bar,
     pub launcher: Launcher,
     pub calendar: Calendar,
@@ -372,6 +424,8 @@ impl Default for Metrics {
     fn default() -> Self {
         Self {
             text_baseline: 0.36,
+            roundness: 2.65,
+            radii: Radii::default(),
             bar: Bar::default(),
             launcher: Launcher::default(),
             calendar: Calendar::default(),
@@ -389,6 +443,10 @@ impl Metrics {
         if let Some(value) = patch.text_baseline {
             self.text_baseline = value;
         }
+        if let Some(value) = patch.roundness {
+            self.roundness = value;
+        }
+        self.radii.merge(&patch.radii);
         self.bar.apply(&patch.bar);
         self.launcher.apply(&patch.launcher);
         self.calendar.apply(&patch.calendar);
@@ -405,6 +463,8 @@ impl Metrics {
 #[serde(default, deny_unknown_fields)]
 pub struct MetricsPatch {
     pub text_baseline: Option<f64>,
+    pub roundness: Option<f64>,
+    pub radii: Radii,
     pub bar: BarPatch,
     pub launcher: LauncherPatch,
     pub calendar: CalendarPatch,

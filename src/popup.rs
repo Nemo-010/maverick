@@ -552,8 +552,9 @@ fn first_selectable(entries: &[MenuEntry]) -> Option<usize> {
 fn draw_selection(theme: &mut Theme, canvas: &mut Raster, x: f32, y: f32, width: f32, height: f32) {
     let selection = theme.paints.selection.clone();
     let fallback = theme.selection;
-    let radius = (height.min(width) * theme.metrics.popup.selection_radius as f32).max(1.0);
-    let Some(path) = crate::theme::squircle_surface(x, y, width, height, radius) else {
+    let radius = (height.min(width) * theme.radius_selection()).max(1.0);
+    let Some(path) = crate::theme::squircle_surface(x, y, width, height, radius, theme.roundness())
+    else {
         return;
     };
     theme.paint_path(
@@ -648,7 +649,8 @@ fn level_at(
     )?;
 
     x11.set_cardinals(window, x11.atoms.maverick_appmenu, &[1])?;
-    if let Err(err) = squircle_window(&x11.conn, window, width, height, corners) {
+    if let Err(err) = squircle_window(&x11.conn, window, width, height, corners, theme.roundness())
+    {
         tracing::warn!(%err, "cannot shape the submenu");
     }
 
@@ -789,6 +791,7 @@ fn paint(
         theme.outline_top,
         theme.outline_bottom,
         omit,
+        theme.roundness(),
     );
 
     (level.window, width, height, canvas)

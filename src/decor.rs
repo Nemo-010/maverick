@@ -185,13 +185,10 @@ pub fn draw_frame(
     // and draw only the title strip.
     let background = theme.bar_background;
     let strip_height = metrics.title_height.min(height);
-    let radius = if metrics.radius == 0 {
-        (theme.metrics.frame.fallback_radius * scale)
-            .round()
-            .max(theme.metrics.frame.fallback_min_radius) as u16
-    } else {
-        metrics.radius
-    };
+    // The theme resolves the frame's radius: an explicit `[metrics.radii] frame`
+    // wins, otherwise `[decorations] corner_radius` does, otherwise the
+    // fallback — the same order every other surface follows.
+    let radius = theme.radius_frame(scale);
     // The shape depends only on the frame size and radius. Hover, pulse and
     // close animations redraw the same window many times; re-sending the Shape
     // request on each of those frames was pure overhead.
@@ -207,9 +204,14 @@ pub fn draw_frame(
             frame,
             &ChangeWindowAttributesAux::new().background_pixel(background_pixel),
         );
-        if let Err(err) =
-            maverick_ui::shape::squircle_corners(&x11.conn, frame, width, height, radius)
-        {
+        if let Err(err) = maverick_ui::shape::squircle_corners(
+            &x11.conn,
+            frame,
+            width,
+            height,
+            radius,
+            theme.roundness(),
+        ) {
             tracing::warn!(%err, "cannot shape the window frame");
         }
     }
@@ -340,6 +342,7 @@ pub fn draw_frame(
                     [corner; 4],
                     thickness,
                     theme.ring,
+                    theme.roundness(),
                 );
             }
         } else {
@@ -359,6 +362,7 @@ pub fn draw_frame(
                 theme
                     .ring
                     .with_alpha((f32::from(theme.ring.a) * fade) as u8),
+                theme.roundness(),
             );
         }
     }
@@ -384,6 +388,7 @@ pub fn draw_frame(
         theme.metrics.frame,
         theme.ring,
         theme.ring_edge,
+        theme.roundness(),
         cache,
     )?;
 
@@ -563,6 +568,7 @@ fn draw_strip_base(
         outline_top,
         outline_bottom,
         crate::theme::OmitEdge::None,
+        theme.roundness(),
     );
 }
 
@@ -579,6 +585,7 @@ fn paint_corner_arc(
     thickness: f32,
     colour: crate::theme::Rgba,
     background: crate::theme::Rgba,
+    roundness: crate::theme::Roundness,
 ) -> Result<()> {
     let mut raster = Raster::new(span, span);
     for pixel in raster.data.chunks_exact_mut(4) {
@@ -593,6 +600,7 @@ fn paint_corner_arc(
         [radius as f32; 4],
         thickness,
         colour,
+        roundness,
     );
     x11.put_rgba_region(
         frame,
@@ -625,6 +633,7 @@ fn paint_frame_edges(
     frame_metrics: crate::theme::Frame,
     ring: crate::theme::Rgba,
     ring_edge: crate::theme::Rgba,
+    roundness: crate::theme::Roundness,
     cache: &mut DecorCache,
 ) -> Result<()> {
     if width == 0 || height == 0 {
@@ -802,6 +811,7 @@ fn paint_frame_edges(
             f32::from(outline_thickness),
             outline_bottom,
             background,
+            roundness,
         )?;
         paint_corner_arc(
             x11,
@@ -815,6 +825,7 @@ fn paint_frame_edges(
             f32::from(outline_thickness),
             outline_bottom,
             background,
+            roundness,
         )?;
     }
 
@@ -872,11 +883,13 @@ fn paint_button_hover(
         return;
     }
 
+    let roundness = theme.roundness();
     let Some(path) = crate::theme::squircle_rect(
         x as f32 + scale as f32,
         y as f32 + scale as f32,
         (size as f32 - 2.0 * scale as f32).max(1.0),
         (size as f32 - 2.0 * scale as f32).max(1.0),
+        roundness,
     ) else {
         return;
     };

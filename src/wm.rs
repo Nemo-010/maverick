@@ -1486,12 +1486,7 @@ impl Wm {
         if width == 0 || height == 0 {
             return;
         }
-        let metrics = self.metrics().scaled(scale);
-        let radius = if metrics.radius == 0 {
-            (9.0 * scale).round().max(4.0) as u16
-        } else {
-            metrics.radius
-        };
+        let radius = self.theme.radius_frame(scale);
         let animations = self.theme.animations;
         let ring = match kind {
             GhostKind::Close => animations.close,
@@ -1557,6 +1552,7 @@ impl Wm {
             radius,
             initial_inset,
             base_thickness,
+            self.theme.roundness(),
         ) {
             tracing::warn!(%err, "cannot shape close ghost");
             let _ = self.x11.conn.destroy_window(window);
@@ -1622,6 +1618,7 @@ impl Wm {
                 ghost.radius,
                 inset,
                 thickness,
+                self.theme.roundness(),
             ) {
                 tracing::warn!(%err, "cannot update close ghost");
                 let _ = self.x11.conn.destroy_window(ghost.window);

@@ -27,7 +27,7 @@ use crate::config::{Config, DockPosition, LayoutMode};
 use crate::damage::upload_raster_diff;
 use crate::decor::blit;
 use crate::text::TextEngine;
-use crate::theme::{Raster, Theme};
+use crate::theme::{Raster, Roundness, Theme};
 use crate::wm::{BarContext, Wm};
 use crate::x11::X11;
 
@@ -132,6 +132,13 @@ pub struct Bar {
     /// on the next pass.
     metrics: crate::theme::Metrics,
     animations: crate::theme::Animations,
+    /// Corner radii in device pixels for this output, resolved by the theme.
+    /// The bar keeps its own copy for the same reason it keeps the metrics:
+    /// popup creation does not thread a theme through.
+    radius_launcher: u16,
+    radius_calendar: u16,
+    radius_popup: u16,
+    radius_thumbnail: u16,
     /// Which edge of the output the bar is attached to.
     position: DockPosition,
     /// Thickness of the bar, in device pixels: its height on a horizontal
@@ -298,6 +305,10 @@ impl Bar {
             window,
             metrics: wm.theme.metrics,
             animations: wm.theme.animations,
+            radius_launcher: wm.theme.radius_launcher(scale),
+            radius_calendar: wm.theme.radius_calendar(scale),
+            radius_popup: wm.theme.radius_popup(scale),
+            radius_thumbnail: wm.theme.radius_thumbnail(scale),
             output_index,
             position: wm.config.bar.position,
             height_px,
@@ -361,6 +372,20 @@ impl Bar {
                 .width(u32::from(width))
                 .height(u32::from(height)),
         )?;
+
+        // A bar is square by default, so this is one rectangle and one
+        // request; a theme that rounds it gets the same curve the outline on
+        // top of it is drawn with.
+        if let Err(err) = maverick_ui::shape::squircle_window(
+            &wm.x11.conn,
+            self.window,
+            width,
+            height,
+            maverick_ui::shape::Corners::all(wm.theme.radius_bar(self.scale)),
+            wm.theme.roundness(),
+        ) {
+            tracing::warn!(%err, "cannot shape the bar");
+        }
 
         Ok(())
     }
@@ -566,7 +591,7 @@ impl Bar {
 
     /// Open or close the launcher. The desktop index is built here, on request,
     /// never in the background.
-    pub fn toggle_launcher(&mut self, x11: &X11, config: &crate::config::Config) {
+    pub fn toggle_launcher(&mut self, x11: &X11, _config: &crate::config::Config) {
         let m = self.metrics;
 
         // The launcher, the application menu and the calendar are popups over
@@ -603,7 +628,7 @@ impl Bar {
             x11,
             (x, y, width, height),
             self.scale,
-            popup_radius(config, self.scale),
+            self.radius_launcher,
             self.launcher_icons,
             self.metrics,
             self.animations,
@@ -624,7 +649,7 @@ impl Bar {
             &wm.x11,
             anchor,
             self.scale,
-            popup_radius(&wm.config, self.scale),
+            self.radius_calendar,
             self.metrics,
             self.animations,
         ) {
@@ -942,7 +967,7 @@ impl Bar {
             self.scale,
             true,
             false,
-            popup_radius(&wm.config, self.scale),
+            self.radius_popup,
         ) {
             Ok(popup) => {
                 self.popup = Some(popup);
@@ -1043,7 +1068,7 @@ impl Bar {
             self.scale,
             true,
             true,
-            popup_radius(&wm.config, self.scale),
+            self.radius_popup,
         ) {
             Ok(popup) => {
                 self.popup = Some(popup);
@@ -1132,7 +1157,7 @@ impl Bar {
             anchor,
             placement,
             self.scale,
-            popup_radius(&wm.config, self.scale),
+            self.radius_thumbnail,
         ) {
             Ok(Some(thumbnails)) => {
                 self.thumbnails = Some(thumbnails);
@@ -1183,7 +1208,7 @@ impl Bar {
             self.scale,
             false,
             false,
-            popup_radius(&wm.config, self.scale),
+            self.radius_popup,
         ) {
             Ok(popup) => {
                 self.popup = Some(popup);
@@ -1413,6 +1438,10 @@ impl Bar {
 
         self.metrics = wm.theme.metrics;
         self.animations = wm.theme.animations;
+        self.radius_launcher = wm.theme.radius_launcher(self.scale);
+        self.radius_calendar = wm.theme.radius_calendar(self.scale);
+        self.radius_popup = wm.theme.radius_popup(self.scale);
+        self.radius_thumbnail = wm.theme.radius_thumbnail(self.scale);
         let now = SystemTime::now();
         let mut dirty = false;
 
@@ -1441,7 +1470,7 @@ impl Bar {
                     self.scale,
                     true,
                     false,
-                    popup_radius(&wm.config, self.scale),
+                    self.radius_popup,
                 ) {
                     Ok(popup) => {
                         self.popup = Some(popup);
@@ -2151,7 +2180,7 @@ impl Bar {
         if let Some((x, y, width, height)) = self.hover {
             let hover_paint = wm.theme.paints.hover.clone();
             let hover_fallback = wm.theme.hover_background;
-            let pitch = height.min(width) as f32 / 2.0;
+            let pitch = height.min(width) as f32 * wm.theme.radius_bar_hover();
             match crate::theme::rounded_rect(
                 x as f32,
                 y as f32,
@@ -2234,17 +2263,19 @@ impl Bar {
             }
         }
 
+        let bar_radius = wm.theme.radius_bar(self.scale);
         crate::theme::paint_surface_outline_gradient(
             &mut canvas,
             0.0,
             0.0,
             f32::from(width),
             f32::from(height),
-            [0.0; 4],
-            self.scale as f32,
+            [f32::from(bar_radius); 4],
+            wm.theme.metrics.bar.outline_width as f32 * self.scale as f32,
             wm.theme.outline_top,
             wm.theme.outline_bottom,
             crate::theme::OmitEdge::None,
+            wm.theme.roundness(),
         );
 
         upload_raster_diff(
@@ -2350,18 +2381,6 @@ fn output_scale(wm: &Wm, output_index: usize) -> f64 {
 
 fn scaled_height(logical: u16, scale: f64) -> u16 {
     ((f64::from(logical) * scale).round() as u16).max(8)
-}
-
-/// Popups use the same corner radius as window decorations, so the calendar,
-/// launcher and submenus feel like part of the same surface language.
-fn popup_radius(config: &crate::config::Config, scale: f64) -> u16 {
-    let logical = config.decorations.corner_radius;
-    let radius = if logical == 0 {
-        9.0 * scale
-    } else {
-        f64::from(logical) * scale
-    };
-    radius.round().max(1.0) as u16
 }
 
 /// Geometry of a bar on one edge of an output.
@@ -4146,6 +4165,7 @@ impl Calendar {
             width,
             height,
             maverick_ui::shape::Corners::top_square_bottom(radius),
+            metrics.roundness.into(),
         ) {
             tracing::warn!(%err, "cannot shape the calendar");
         }
@@ -4301,7 +4321,13 @@ impl Calendar {
                 f32::from(button_size),
                 f32::from(button_size),
             );
-            match crate::theme::squircle_rect(bounds.0, bounds.1, bounds.2, bounds.3) {
+            match crate::theme::squircle_rect(
+                bounds.0,
+                bounds.1,
+                bounds.2,
+                bounds.3,
+                theme.roundness(),
+            ) {
                 Some(path) => theme.paint_path(&mut canvas, bounds, &path, &hover, fallback, 1.0),
                 None => theme.paint_rect(
                     &mut canvas,
@@ -4415,7 +4441,13 @@ impl Calendar {
                     (cell_w - 2 * inset_x).max(1) as f32,
                     (row_h - 2 * inset_y).max(1) as f32,
                 );
-                match crate::theme::squircle_rect(pixel.0, pixel.1, pixel.2, pixel.3) {
+                match crate::theme::squircle_rect(
+                    pixel.0,
+                    pixel.1,
+                    pixel.2,
+                    pixel.3,
+                    theme.roundness(),
+                ) {
                     Some(path) => {
                         theme.paint_path(&mut canvas, pixel, &path, &today, fallback, 1.0)
                     }
@@ -4503,6 +4535,7 @@ impl Calendar {
             theme.outline_top,
             theme.outline_bottom,
             crate::theme::OmitEdge::Top,
+            theme.roundness(),
         );
 
         let _ = height;
@@ -4662,9 +4695,14 @@ impl ThumbPopup {
             ThumbPlacement::Right => maverick_ui::shape::Corners::left_square_right(radius),
             ThumbPlacement::Left => maverick_ui::shape::Corners::right_square_left(radius),
         };
-        if let Err(err) =
-            maverick_ui::shape::squircle_window(&x11.conn, window, width, height, corners)
-        {
+        if let Err(err) = maverick_ui::shape::squircle_window(
+            &x11.conn,
+            window,
+            width,
+            height,
+            corners,
+            Roundness(theme.metrics.roundness),
+        ) {
             tracing::warn!(%err, "cannot shape the thumbnails");
         }
 
@@ -4718,6 +4756,7 @@ impl ThumbPopup {
             theme.outline_top,
             theme.outline_bottom,
             omit,
+            theme.roundness(),
         );
 
         x11.put_rgba(window, x11.frame_depth(), width, height, &canvas.data)?;
@@ -4931,6 +4970,7 @@ impl Menu {
             width,
             height,
             maverick_ui::shape::Corners::top_square_bottom(radius),
+            metrics.roundness.into(),
         ) {
             tracing::warn!(%err, "cannot shape the launcher");
         }
@@ -5712,6 +5752,7 @@ impl Menu {
             theme.outline_top,
             theme.outline_bottom,
             crate::theme::OmitEdge::Top,
+            theme.roundness(),
         );
     }
 }

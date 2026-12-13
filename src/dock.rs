@@ -682,7 +682,15 @@ impl Dock {
             {
                 blit(&mut canvas, &image, hx, hy, 1.0);
             } else {
-                fill_squircle(&mut canvas, hx, hy, hw, hh, wm.theme.hover_background);
+                fill_squircle(
+                    &mut canvas,
+                    &wm.theme,
+                    hx,
+                    hy,
+                    hw,
+                    hh,
+                    wm.theme.hover_background,
+                );
             }
         }
 
@@ -948,7 +956,7 @@ fn paint_squircle(
         return;
     }
     let bounds = (x as f32, y as f32, f32::from(width), f32::from(height));
-    match crate::theme::squircle_rect(bounds.0, bounds.1, bounds.2, bounds.3) {
+    match crate::theme::squircle_rect(bounds.0, bounds.1, bounds.2, bounds.3, theme.roundness()) {
         Some(path) => theme.paint_path(canvas, bounds, &path, paint, fallback, 1.0),
         None => theme.paint_rect(
             canvas, bounds.0, bounds.1, bounds.2, bounds.3, paint, fallback, 1.0,
@@ -995,13 +1003,25 @@ fn draw_plus(
     );
 }
 
-fn fill_squircle(canvas: &mut Raster, x: i32, y: i32, width: u16, height: u16, colour: Rgba) {
+fn fill_squircle(
+    canvas: &mut Raster,
+    theme: &crate::theme::Theme,
+    x: i32,
+    y: i32,
+    width: u16,
+    height: u16,
+    colour: Rgba,
+) {
     if width == 0 || height == 0 {
         return;
     }
-    let Some(path) =
-        crate::theme::squircle_rect(x as f32, y as f32, f32::from(width), f32::from(height))
-    else {
+    let Some(path) = crate::theme::squircle_rect(
+        x as f32,
+        y as f32,
+        f32::from(width),
+        f32::from(height),
+        theme.roundness(),
+    ) else {
         return;
     };
     let Some(mut pixmap) = canvas.pixmap() else {

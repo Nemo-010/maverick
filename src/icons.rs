@@ -630,7 +630,7 @@ pub fn placeholder(
 ) -> Raster {
     let mut raster = Raster::new(size, size);
     let side = f32::from(size);
-    if let Some(path) = crate::theme::squircle_rect(0.0, 0.0, side, side) {
+    if let Some(path) = crate::theme::squircle_rect(0.0, 0.0, side, side, theme.roundness()) {
         theme.paint_path(
             &mut raster,
             (0.0, 0.0, side, side),

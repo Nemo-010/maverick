@@ -53,10 +53,28 @@ background_opacity = 0.9
 # default look. A user's `[theme.metrics]` overrides individual keys.
 [metrics]
 text_baseline = 0.36
+# The superellipse exponent every rounded corner is drawn *and* clipped with:
+# 2.0 is an ellipse, 2.65 the Meego/N9 curve this theme is built on, higher
+# values push the shoulders towards a right angle.
+roundness = 2.65
+
+# Corner radii per surface, in logical pixels. An absent key follows
+# `[decorations] corner_radius` — the one value every surface shared before
+# radii were per-surface — so these are commented out rather than pinned to the
+# current frame radius: set one to detach that surface from the shared value,
+# including `bar = 0.0` for a bar that is flush with its edge.
+# [metrics.radii]
+# bar = 0.0            # the bar window; square by default, flush with its edge
+# launcher = 12.0      # rounded on the edge away from the bar
+# calendar = 12.0
+# popup = 12.0         # cascade levels, rounded on the unattached edges
+# thumbnail = 12.0     # the window picker
+# frame = 12.0         # window frames; the same as [decorations] corner_radius
 
 [metrics.bar]
 padding = 9.0
 icon_label_gap = 4.0
+hover_radius = 0.5
 small_font_size = 10.5
 glyph = 18.0
 item_gap = 8.0

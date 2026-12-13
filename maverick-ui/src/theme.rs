@@ -19,8 +19,9 @@ use serde::Deserialize;
 pub use crate::metrics::{
     Animations, AnimationsPatch, Bar, BarPatch, Calendar, CalendarPatch, Dock, DockPatch, Flash,
     FlashPatch, Frame, FramePatch, Launcher, LauncherPatch, Metrics, MetricsPatch, Placeholder,
-    PlaceholderPatch, Popup, PopupPatch, Ring, RingPatch, Thumbnail, ThumbnailPatch,
+    PlaceholderPatch, Popup, PopupPatch, Radii, Ring, RingPatch, Thumbnail, ThumbnailPatch,
 };
+pub use crate::shape::Roundness;
 
 const DEFAULT_BAR_BACKGROUND: &str = "#101418ff";
 const DEFAULT_BAR_FOREGROUND: &str = "#d8dee9";
@@ -612,6 +613,14 @@ pub struct Theme {
     pub calendar_today: Rgba,
     /// Sizes and proportions for every surface.
     pub metrics: Metrics,
+    /// Corner radii per surface, as the theme and the frame configuration give
+    /// them. `None` means "follow [`Theme::corner_radius`]"; the accessors below
+    /// are the only place that resolution happens, so every surface rounds by
+    /// the same rule.
+    pub radii: Radii,
+    /// The radius every surface inherited before radii were per-surface: the
+    /// frame's configured radius, or the fallback when that is zero.
+    shared_radius: f64,
     /// Animation timings.
     pub animations: Animations,
     pub corner_radius: u16,
@@ -889,8 +898,15 @@ impl Theme {
         let (bar_background_top, bar_background_bottom) = gradient(bar_background);
         let (menu_background_top, menu_background_bottom) = gradient(menu_background);
 
+        let shared_radius = if corner_radius == 0 {
+            metrics.frame.fallback_radius
+        } else {
+            f64::from(corner_radius)
+        };
         let mut theme = Self {
             dir,
+            radii: metrics.radii,
+            shared_radius,
             shared: std::cell::RefCell::new(HashMap::new()),
             shared_order: std::cell::RefCell::new(VecDeque::new()),
             paint_config: config.paint.clone(),
@@ -1264,6 +1280,73 @@ impl Theme {
         }
     }
 
+    /// The superellipse exponent every rounded corner is drawn and clipped
+    /// with. Both sides read it here, so a theme cannot make the clip and the
+    /// artwork disagree.
+    pub fn roundness(&self) -> Roundness {
+        Roundness(self.metrics.roundness)
+    }
+
+    /// A surface's radius in device pixels, inheriting the shared one when the
+    /// theme does not name it.
+    fn radius_or(&self, which: Option<f64>, scale: f64) -> u16 {
+        let logical = which.unwrap_or(self.shared_radius).max(0.0);
+        (logical * scale).round().max(1.0) as u16
+    }
+
+    /// The bar window's radius. Zero by default: a bar is flush with its edge.
+    pub fn radius_bar(&self, scale: f64) -> u16 {
+        let logical = self.radii.bar.unwrap_or(0.0).max(0.0);
+        (logical * scale).round() as u16
+    }
+
+    /// The launcher, rounded on the edge away from the bar.
+    pub fn radius_launcher(&self, scale: f64) -> u16 {
+        self.radius_or(self.radii.launcher, scale)
+    }
+
+    /// The month view.
+    pub fn radius_calendar(&self, scale: f64) -> u16 {
+        self.radius_or(self.radii.calendar, scale)
+    }
+
+    /// One cascade level, rounded on whichever edges are not attached.
+    pub fn radius_popup(&self, scale: f64) -> u16 {
+        self.radius_or(self.radii.popup, scale)
+    }
+
+    /// The window picker.
+    pub fn radius_thumbnail(&self, scale: f64) -> u16 {
+        self.radius_or(self.radii.thumbnail, scale)
+    }
+
+    /// A window frame. The frame keeps `[decorations] corner_radius` as its
+    /// user-facing control, so an explicit `[metrics.radii] frame` is the only
+    /// thing that overrides it, and a zero configuration falls back exactly as
+    /// it always did.
+    pub fn radius_frame(&self, scale: f64) -> u16 {
+        match self.radii.frame {
+            Some(logical) => (logical.max(0.0) * scale).round() as u16,
+            None if self.corner_radius == 0 => {
+                let m = self.metrics.frame;
+                (m.fallback_radius * scale)
+                    .round()
+                    .max(m.fallback_min_radius) as u16
+            }
+            None => (f64::from(self.corner_radius) * scale).round().max(1.0) as u16,
+        }
+    }
+
+    /// A hovered bar item's pill radius, as a fraction of the pill's short side.
+    pub fn radius_bar_hover(&self) -> f32 {
+        self.metrics.bar.hover_radius.clamp(0.0, 0.5) as f32
+    }
+
+    /// A selected cascade row's radius, as a fraction of the row height.
+    pub fn radius_selection(&self) -> f32 {
+        self.metrics.popup.selection_radius.clamp(0.0, 0.5) as f32
+    }
+
     /// Whether the selected theme ships this SVG asset. Callers that have a
     /// built-in vector fallback can use this to tell "no asset" from the
     /// fallback shape `image` would otherwise return.
@@ -1623,7 +1706,13 @@ impl Theme {
 /// `|x|^2.65 + |y|^2.65 = 1` is the curve fitted from the Meego/N9 Inkscape
 /// launcher icon. It is rounder than the old exponent-4 shape, which had
 /// visibly square shoulders, but is not a plain ellipse.
-pub fn squircle_rect(x: f32, y: f32, w: f32, h: f32) -> Option<tiny_skia::Path> {
+pub fn squircle_rect(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    roundness: Roundness,
+) -> Option<tiny_skia::Path> {
     if w <= 0.0 || h <= 0.0 {
         return None;
     }
@@ -1631,7 +1720,9 @@ pub fn squircle_rect(x: f32, y: f32, w: f32, h: f32) -> Option<tiny_skia::Path> 
     let cy = y + h / 2.0;
     let rx = w / 2.0;
     let ry = h / 2.0;
-    let exponent = 2.0 / 2.65;
+    // Computed in f32 exactly as the fixed 2.65 was, so the default curve is
+    // bit-identical rather than one ulp away from it.
+    let exponent = 2.0_f32 / roundness.clamped() as f32;
     let steps = 96usize;
 
     let mut builder = tiny_skia::PathBuilder::new();
@@ -1715,6 +1806,7 @@ pub fn paint_surface_outline(
     radii: [f32; 4],
     thickness: f32,
     colour: Rgba,
+    roundness: Roundness,
 ) {
     paint_surface_outline_edges(
         canvas,
@@ -1726,6 +1818,7 @@ pub fn paint_surface_outline(
         thickness,
         colour,
         OmitEdge::None,
+        roundness,
     );
 }
 
@@ -1740,11 +1833,12 @@ pub fn paint_surface_outline_edges(
     thickness: f32,
     colour: Rgba,
     omit: OmitEdge,
+    roundness: Roundness,
 ) {
     if width <= 0.0 || height <= 0.0 || thickness <= 0.0 {
         return;
     }
-    let Some(path) = outline_path(x, y, width, height, radii, omit) else {
+    let Some(path) = outline_path(x, y, width, height, radii, omit, roundness) else {
         return;
     };
     let Some(mut pixmap) = canvas.pixmap() else {
@@ -1781,11 +1875,12 @@ pub fn paint_surface_outline_gradient(
     top: Rgba,
     bottom: Rgba,
     omit: OmitEdge,
+    roundness: Roundness,
 ) {
     if width <= 0.0 || height <= 0.0 || thickness <= 0.0 {
         return;
     }
-    let Some(path) = outline_path(x, y, width, height, radii, omit) else {
+    let Some(path) = outline_path(x, y, width, height, radii, omit, roundness) else {
         return;
     };
     let Some(shader) = tiny_skia::LinearGradient::new(
@@ -1829,17 +1924,25 @@ fn outline_path(
     height: f32,
     radii: [f32; 4],
     omit: OmitEdge,
+    roundness: Roundness,
 ) -> Option<tiny_skia::Path> {
     if omit == OmitEdge::None {
-        squircle_path(x, y, width, height, radii)
+        squircle_path(x, y, width, height, radii, roundness)
     } else {
-        squircle_path_omitting(x, y, width, height, radii, omit)
+        squircle_path_omitting(x, y, width, height, radii, omit, roundness)
     }
 }
 
 /// Build the per-corner squircle contour used for outlines and filled
 /// surfaces. `radii` is top-left, top-right, bottom-right, bottom-left.
-pub fn squircle_path(x: f32, y: f32, w: f32, h: f32, radii: [f32; 4]) -> Option<tiny_skia::Path> {
+pub fn squircle_path(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radii: [f32; 4],
+    roundness: Roundness,
+) -> Option<tiny_skia::Path> {
     if w <= 0.0 || h <= 0.0 {
         return None;
     }
@@ -1856,22 +1959,22 @@ pub fn squircle_path(x: f32, y: f32, w: f32, h: f32, radii: [f32; 4]) -> Option<
     builder.line_to(x + w - tr, y);
     for step in 1..=steps {
         let edge = tr * step as f32 / steps as f32;
-        builder.line_to(x + w - corner_offset(edge, tr), y + edge);
+        builder.line_to(x + w - corner_offset(edge, tr, roundness), y + edge);
     }
     builder.line_to(x + w, y + h - br);
     for step in 1..=steps {
         let edge = br * (1.0 - step as f32 / steps as f32);
-        builder.line_to(x + w - corner_offset(edge, br), y + h - edge);
+        builder.line_to(x + w - corner_offset(edge, br, roundness), y + h - edge);
     }
     builder.line_to(x + bl, y + h);
     for step in 1..=steps {
         let edge = bl * step as f32 / steps as f32;
-        builder.line_to(x + corner_offset(edge, bl), y + h - edge);
+        builder.line_to(x + corner_offset(edge, bl, roundness), y + h - edge);
     }
     builder.line_to(x, y + tl);
     for step in 1..=steps {
         let edge = tl * (1.0 - step as f32 / steps as f32);
-        builder.line_to(x + corner_offset(edge, tl), y + edge);
+        builder.line_to(x + corner_offset(edge, tl, roundness), y + edge);
     }
     builder.close();
     builder.finish()
@@ -1884,6 +1987,7 @@ fn squircle_path_omitting(
     h: f32,
     radii: [f32; 4],
     omit: OmitEdge,
+    roundness: Roundness,
 ) -> Option<tiny_skia::Path> {
     if w <= 0.0 || h <= 0.0 {
         return None;
@@ -1907,7 +2011,7 @@ fn squircle_path_omitting(
         (0..=steps)
             .map(|step| {
                 let edge = tr * step as f32 / steps as f32;
-                (x + w - corner_offset(edge, tr), y + edge)
+                (x + w - corner_offset(edge, tr, roundness), y + edge)
             })
             .collect()
     }));
@@ -1916,7 +2020,7 @@ fn squircle_path_omitting(
         (0..=steps)
             .map(|step| {
                 let edge = br * (1.0 - step as f32 / steps as f32);
-                (x + w - corner_offset(edge, br), y + h - edge)
+                (x + w - corner_offset(edge, br, roundness), y + h - edge)
             })
             .collect()
     }));
@@ -1925,7 +2029,7 @@ fn squircle_path_omitting(
         (0..=steps)
             .map(|step| {
                 let edge = bl * step as f32 / steps as f32;
-                (x + corner_offset(edge, bl), y + h - edge)
+                (x + corner_offset(edge, bl, roundness), y + h - edge)
             })
             .collect()
     }));
@@ -1934,7 +2038,7 @@ fn squircle_path_omitting(
         (0..=steps)
             .map(|step| {
                 let edge = tl * (1.0 - step as f32 / steps as f32);
-                (x + corner_offset(edge, tl), y + edge)
+                (x + corner_offset(edge, tl, roundness), y + edge)
             })
             .collect()
     }));
@@ -1959,12 +2063,13 @@ fn squircle_path_omitting(
     builder.finish()
 }
 
-fn corner_offset(edge: f32, radius: f32) -> f32 {
+fn corner_offset(edge: f32, radius: f32, roundness: Roundness) -> f32 {
     if radius <= 0.0 || edge >= radius {
         return 0.0;
     }
+    let n = roundness.clamped() as f32;
     let q = (radius - edge) / radius;
-    radius * (1.0 - (1.0 - q.powf(2.65)).powf(1.0 / 2.65))
+    radius * (1.0 - (1.0 - q.powf(n)).powf(1.0 / n))
 }
 
 /// Pixel damage between two rasters. Consecutive changed rows are merged when
@@ -2414,7 +2519,14 @@ pub fn div255(value: u32) -> u32 {
 /// A rectangle with superellipse corners of a fixed radius. Unlike
 /// [`squircle_rect`] this keeps straight edges, so wide menu rows and bars do
 /// not turn into ovals.
-pub fn squircle_surface(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<tiny_skia::Path> {
+pub fn squircle_surface(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    roundness: Roundness,
+) -> Option<tiny_skia::Path> {
     if w <= 0.0 || h <= 0.0 {
         return None;
     }
@@ -2425,22 +2537,22 @@ pub fn squircle_surface(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<t
     builder.line_to(x + w - r, y);
     for step in 1..=steps {
         let edge = r * step as f32 / steps as f32;
-        builder.line_to(x + w - corner_offset(edge, r), y + edge);
+        builder.line_to(x + w - corner_offset(edge, r, roundness), y + edge);
     }
     builder.line_to(x + w, y + h - r);
     for step in 1..=steps {
         let edge = r * (1.0 - step as f32 / steps as f32);
-        builder.line_to(x + w - corner_offset(edge, r), y + h - edge);
+        builder.line_to(x + w - corner_offset(edge, r, roundness), y + h - edge);
     }
     builder.line_to(x + r, y + h);
     for step in 1..=steps {
         let edge = r * step as f32 / steps as f32;
-        builder.line_to(x + corner_offset(edge, r), y + h - edge);
+        builder.line_to(x + corner_offset(edge, r, roundness), y + h - edge);
     }
     builder.line_to(x, y + r);
     for step in 1..=steps {
         let edge = r * (1.0 - step as f32 / steps as f32);
-        builder.line_to(x + corner_offset(edge, r), y + edge);
+        builder.line_to(x + corner_offset(edge, r, roundness), y + edge);
     }
     builder.close();
     builder.finish()
@@ -2611,6 +2723,95 @@ mod paint_tests {
     fn an_empty_paint_table_is_an_error() {
         let spec: PaintSpec = toml::from_str("angle = 45.0").expect("parses");
         assert!(Paint::resolve(Some(&spec), rgba("#000000")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod radius_tests {
+    use super::*;
+
+    fn theme_with(corner_radius: u16, radii: Radii) -> Theme {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../themes/maverick");
+        let config = ThemeConfig {
+            name: dir.display().to_string(),
+            metrics: MetricsPatch {
+                radii,
+                ..MetricsPatch::default()
+            },
+            ..ThemeConfig::default()
+        };
+        Theme::load(&config, corner_radius, true).expect("the shipped theme loads")
+    }
+
+    #[test]
+    fn every_surface_follows_the_frame_radius_by_default() {
+        // The one shared value every surface had before radii were per-surface.
+        let theme = theme_with(12, Radii::default());
+        assert_eq!(theme.radius_launcher(1.0), 12);
+        assert_eq!(theme.radius_calendar(1.0), 12);
+        assert_eq!(theme.radius_popup(1.0), 12);
+        assert_eq!(theme.radius_thumbnail(1.0), 12);
+        assert_eq!(theme.radius_frame(1.0), 12);
+        // The bar is the exception: flush with its edge unless it says otherwise.
+        assert_eq!(theme.radius_bar(1.0), 0);
+    }
+
+    #[test]
+    fn a_named_radius_detaches_one_surface() {
+        let radii = Radii {
+            launcher: Some(2.0),
+            popup: Some(0.0),
+            ..Radii::default()
+        };
+        let theme = theme_with(12, radii);
+        assert_eq!(theme.radius_launcher(1.0), 2);
+        assert_eq!(
+            theme.radius_popup(1.0),
+            1,
+            "zero clamps to one device pixel"
+        );
+        assert_eq!(theme.radius_calendar(1.0), 12, "the rest follow the config");
+    }
+
+    #[test]
+    fn radii_scale_with_the_output() {
+        let theme = theme_with(12, Radii::default());
+        assert_eq!(theme.radius_launcher(2.0), 24);
+        assert_eq!(theme.radius_launcher(1.5), 18);
+    }
+
+    #[test]
+    fn a_frame_radius_can_be_made_square() {
+        // An explicit zero is a square frame, not "follow the configuration".
+        let radii = Radii {
+            frame: Some(0.0),
+            ..Radii::default()
+        };
+        assert_eq!(theme_with(12, radii).radius_frame(1.0), 0);
+
+        // With no configuration radius the frame falls back, as it always has.
+        assert_eq!(
+            theme_with(0, Radii::default()).radius_frame(1.0),
+            Metrics::default().frame.fallback_radius as u16
+        );
+    }
+
+    #[test]
+    fn the_bar_can_be_rounded() {
+        let radii = Radii {
+            bar: Some(8.0),
+            ..Radii::default()
+        };
+        assert_eq!(theme_with(12, radii).radius_bar(1.0), 8);
+        assert_eq!(theme_with(12, radii).radius_bar(2.0), 16);
+    }
+
+    #[test]
+    fn the_corner_curve_comes_from_the_theme_and_is_clamped() {
+        let theme = theme_with(12, Radii::default());
+        assert_eq!(theme.roundness(), Roundness(2.65));
+        assert_eq!(Roundness(1.0).clamped(), 1.5, "flatter than an ellipse");
+        assert_eq!(Roundness(99.0).clamped(), 12.0, "past a squarer shoulder");
     }
 }
 
