@@ -1099,68 +1099,13 @@ impl Bar {
     /// The rows the sound panel shows: one slider per output, one per
     /// application that is playing, and the mute switches.
     fn sound_panel_rows(&self, wm: &Wm) -> (String, Vec<crate::panel::PanelRow>) {
-        use crate::panel::{PanelAction, PanelRow, PanelTarget};
-
         let Some(host) = wm.sound.as_ref() else {
-            return ("Sound".into(), vec![PanelRow::row("No audio", "")]);
-        };
-        let state = host.state();
-        if !state.available {
             return (
                 "Sound".into(),
-                vec![PanelRow::row(
-                    format!("No audio backend ({})", state.backend.program()),
-                    "",
-                )],
+                vec![crate::panel::PanelRow::row("No audio", "")],
             );
-        }
-
-        let mut rows = vec![crate::panel::PanelRow::heading("Outputs")];
-        for sink in &state.sinks {
-            let label = if sink.default {
-                format!("{} (default)", sink.description)
-            } else {
-                sink.description.clone()
-            };
-            let mut row = PanelRow::slider(
-                label,
-                sink.volume,
-                PanelAction::SetVolume {
-                    target: PanelTarget::Sink(sink.index),
-                    volume: sink.volume,
-                },
-            );
-            row.value = if sink.muted {
-                "muted".into()
-            } else {
-                format!("{}%", sink.volume)
-            };
-            row = row.with_off(sink.muted).with_selected(sink.default);
-            rows.push(row);
-        }
-
-        if !state.streams.is_empty() {
-            rows.push(PanelRow::heading("Applications"));
-            for stream in &state.streams {
-                let mut row = PanelRow::slider(
-                    stream.app.clone(),
-                    stream.volume,
-                    PanelAction::SetVolume {
-                        target: PanelTarget::Stream(stream.index),
-                        volume: stream.volume,
-                    },
-                );
-                row.value = if stream.muted {
-                    "muted".into()
-                } else {
-                    format!("{}%", stream.volume)
-                };
-                rows.push(row.with_off(stream.muted));
-            }
-        }
-
-        let _ = wm;
-        ("Sound".into(), rows)
+        };
+        sound_panel_rows_from(&host.state())
     }
 
     /// The rows a panel kind shows, or `None` when the kind is unknown.
@@ -6175,6 +6120,91 @@ fn network_panel_rows(
     (network_panel_title(kind).into(), rows)
 }
 
+/// The rows the sound panel shows for one state.
+///
+/// Built outside the bar so the shape of the list can be tested without a
+/// session. A backend that lists no outputs — `amixer`'s single mixer, or
+/// `wpctl`, which has no way to enumerate them on the versions distributions
+/// ship — still has the master volume, and the panel must offer it: a heading
+/// with nothing under it cannot be dragged.
+fn sound_panel_rows_from(
+    state: &crate::sound::SoundState,
+) -> (String, Vec<crate::panel::PanelRow>) {
+    use crate::panel::{PanelAction, PanelRow, PanelTarget};
+
+    if !state.available {
+        return (
+            "Sound".into(),
+            vec![PanelRow::row(
+                format!("No audio backend ({})", state.backend.program()),
+                "",
+            )],
+        );
+    }
+
+    let mut rows = vec![PanelRow::heading("Outputs")];
+    if state.sinks.is_empty() {
+        let mut row = PanelRow::slider(
+            "Default output",
+            state.volume,
+            PanelAction::SetVolume {
+                target: PanelTarget::Default,
+                volume: state.volume,
+            },
+        );
+        row.value = if state.muted {
+            "muted".into()
+        } else {
+            format!("{}%", state.volume)
+        };
+        rows.push(row.with_off(state.muted).with_selected(true));
+    }
+    for sink in &state.sinks {
+        let label = if sink.default {
+            format!("{} (default)", sink.description)
+        } else {
+            sink.description.clone()
+        };
+        let mut row = PanelRow::slider(
+            label,
+            sink.volume,
+            PanelAction::SetVolume {
+                target: PanelTarget::Sink(sink.index),
+                volume: sink.volume,
+            },
+        );
+        row.value = if sink.muted {
+            "muted".into()
+        } else {
+            format!("{}%", sink.volume)
+        };
+        row = row.with_off(sink.muted).with_selected(sink.default);
+        rows.push(row);
+    }
+
+    if !state.streams.is_empty() {
+        rows.push(PanelRow::heading("Applications"));
+        for stream in &state.streams {
+            let mut row = PanelRow::slider(
+                stream.app.clone(),
+                stream.volume,
+                PanelAction::SetVolume {
+                    target: PanelTarget::Stream(stream.index),
+                    volume: stream.volume,
+                },
+            );
+            row.value = if stream.muted {
+                "muted".into()
+            } else {
+                format!("{}%", stream.volume)
+            };
+            rows.push(row.with_off(stream.muted));
+        }
+    }
+
+    ("Sound".into(), rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6446,6 +6476,57 @@ mod tests {
         assert!(labels(&all).contains(&"enp1s0".to_string()));
         assert!(labels(&all).contains(&"Wi-Fi".to_string()));
         assert!(labels(&all).contains(&"Bluetooth".to_string()));
+    }
+
+    /// A sound state with no output list, as `wpctl` and `amixer` report.
+    fn master_only_state() -> crate::sound::SoundState {
+        crate::sound::SoundState {
+            available: true,
+            volume: 40,
+            muted: false,
+            backend: crate::sound::Backend::WirePlumber,
+            sinks: Vec::new(),
+            streams: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_backend_without_an_output_list_still_gets_a_slider() {
+        // Under `wpctl` (or `amixer`) nothing enumerates the outputs, so the
+        // panel used to draw an "Outputs" heading over an empty box and the
+        // volume could not be changed at all. The master volume is the one
+        // control that always exists.
+        let (title, rows) = sound_panel_rows_from(&master_only_state());
+        assert_eq!(title, "Sound");
+        assert_eq!(rows.len(), 2, "one heading and one slider: {rows:?}");
+        assert!(rows[0].heading);
+        assert_eq!(rows[1].label, "Default output");
+        assert_eq!(rows[1].slider, Some(40));
+        assert_eq!(
+            rows[1].action,
+            Some(crate::panel::PanelAction::SetVolume {
+                target: crate::panel::PanelTarget::Default,
+                volume: 40,
+            })
+        );
+    }
+
+    #[test]
+    fn a_backend_that_lists_outputs_does_not_get_the_fallback_row() {
+        let mut state = master_only_state();
+        state.backend = crate::sound::Backend::Pulse;
+        state.sinks = vec![crate::sound::Sink {
+            index: 0,
+            name: "speakers".into(),
+            description: "Speakers".into(),
+            volume: 55,
+            muted: false,
+            default: true,
+        }];
+        let (_, rows) = sound_panel_rows_from(&state);
+        assert_eq!(rows.len(), 2, "a heading and the real sink: {rows:?}");
+        assert_eq!(rows[1].label, "Speakers (default)");
+        assert_eq!(rows[1].slider, Some(55));
     }
 
     #[test]

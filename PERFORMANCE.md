@@ -464,6 +464,49 @@ wakes for whichever arrives first. A backend without a stream still uses
 `recv_timeout` at its polling cadence, and a stream that ends forces one read so
 the subscriber is only re-armed against a live sound server.
 
+### The backend is chosen by what it can do, not by what is installed first
+
+Three programs can answer, and the module used to take the first one it found on
+`PATH`, with `wpctl` first. On a PipeWire desktop that is the wrong choice:
+`pipewire-pulse` is running as well, so `pactl` is available and reaches the same
+audio graph, and everything the panel is built around comes from it.
+
+| | `pactl` | `wpctl` | `amixer` |
+|---|---|---|---|
+| default output's volume and mute | yes | yes | yes |
+| every output, with a name and description | `list sinks` | only `status`, a drawn tree | no |
+| every application playing | `list sink-inputs` | `status` | no |
+| make an output the default, by name | yes | only by node id | no |
+| change events | `subscribe` | no | no |
+
+Measured on PipeWire 1.4.2 with WirePlumber 0.5.8 and both tools installed, two
+null sinks and a stream playing, under Xvfb:
+
+- The panel was **207x53 with no row that answered a click**, because `wpctl`
+  cannot enumerate outputs on any version distributions ship (`wpctl list`
+  arrived after 0.5.8, and `set-default` takes a node id, not a name). Nothing
+  in the panel could be dragged.
+- With `pactl` chosen it is **207x161 with one slider per output**, and dragging
+  row 1 moved the first sink while row 2 moved the second — the two listings have
+  different id spaces, and going through `pactl` keeps each row pointing at its
+  own device.
+
+`wpctl` also has no event stream, so it must be polled; `pactl subscribe` on
+`pipewire-pulse` reports a volume or mute change immediately. The order is
+therefore `pactl`, then `wpctl`, then `amixer`, and being installed is not taken
+as proof of working: each candidate is probed by running it, since a `pactl`
+without `pipewire-pulse` behind it fails and so does a `wpctl` on a machine whose
+session manager is plain PulseAudio. The probe is repeated while nothing answers,
+so a sound server that starts after the WM is picked up.
+
+One trap came out of the same stream: `pactl subscribe` reports every client that
+connects, and a read opens five of them. Reacting to all events made each read
+schedule the next: **1076 `pactl` invocations in five idle seconds**, 110 ms of
+CPU, on a machine that was doing nothing. Only `sink`, `sink-input` and `server`
+events are acted on now — the objects that are actually drawn — which brings the
+same five seconds to **5 invocations, one read**, all of it the stream starting or
+stopping.
+
 ### Animations were redrawn per event, not per frame
 
 Every pulse and flash used to be redrawn on each loop pass. While uploads cost

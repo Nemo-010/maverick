@@ -45,9 +45,10 @@ modules = ["start", "appmenu", "workspaces", "spacer", "dock", "spacer", "tray",
 # Any `strftime` format. %a %d %b is the localised date, %H:%M the time.
 format = "%a %d %b %H:%M"
 
-# The sound module reads its backend from what the machine has (wpctl, then
-# pactl, then amixer) and updates it on its own thread. Clicking it opens a panel
-# with one slider per output and one per application that is playing.
+# The sound module reads its backend from what answers, not from what is
+# installed: pactl first (it can list outputs and applications and streams
+# changes), then wpctl, then amixer. Clicking it opens a panel with one slider
+# per output and one per application that is playing.
 [bar.module_options.sound]
 # The loudest the sliders may ask for. 100 is unity gain; raise it to allow
 # overdrive up to 150 on a sound server that supports it.

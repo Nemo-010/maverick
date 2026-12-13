@@ -144,6 +144,11 @@ the sliders, the sound monitor's command path, or the bar's hit testing: a
 `Bar::contains` that omits the panel and a monitor thread that only drained
 commands after an event both looked exactly like "the sliders do nothing".
 
+It also covers the backend probe. The module prefers `pactl` and only falls back
+to `wpctl`, so a probe that rejected the fake would leave the panel with no rows
+and the walk below would fail — which is what a `pactl` installed without
+`pipewire-pulse` behind it looks like.
+
 ## 4. Manual visual and interaction pass
 
 Start a disposable session:

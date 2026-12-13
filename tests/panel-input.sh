@@ -24,12 +24,20 @@ mkdir -p "$WORK/bin" "$WORK/config/maverick/themes" "$WORK/state"
 cp -r "$(dirname "$0")/../themes/maverick" "$WORK/config/maverick/themes/"
 
 # A fake pactl: two sinks and one application stream. The volume it was last
-# asked to set is kept in a file, so get-sink-volume reflects the change.
+# asked to set is kept in a file, so get-sink-volume reflects the change. It also
+# answers `info`, which is what the module runs to tell an installed backend from
+# a working one: without it the probe fails, no backend is chosen, and the panel
+# is empty.
 cat >"$WORK/bin/pactl" <<'FAKE'
 #!/bin/sh
 state="$FAKE_STATE"
 [ -f "$state/vol" ] || echo 50 >"$state/vol"
 case "$1" in
+  # The backend probe: a backend is picked only when it answers, so the fake has
+  # to answer the same call the real one does.
+  info)
+      echo "Server Name: PulseAudio (on PipeWire 1.4.2)"
+      ;;
   get-sink-volume)
       echo "Volume: front-left: 32768 / $(cat "$state/vol")% / -18.06 dB"
       ;;
