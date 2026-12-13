@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use x11rb::protocol::xproto::ConnectionExt as _;
 
 use crate::text::TextEngine;
-use crate::theme::{Raster, Rgba};
+use crate::theme::Raster;
 
 /// Preferred icon sizes, largest first. A theme is asked for the smallest entry
 /// that still covers the device size, because downscaling reads better than
@@ -30,7 +30,7 @@ pub struct IconCache {
     /// not walk the theme directories again on the next frame.
     cache: HashMap<(String, u16), Option<Raster>>,
     /// Fallback tiles, which depend on the accent colour and the initial.
-    placeholders: HashMap<(String, u16, u32), Raster>,
+    placeholders: HashMap<(String, u16, String), Raster>,
     roots: Vec<PathBuf>,
 }
 
@@ -150,20 +150,19 @@ impl IconCache {
     pub fn placeholder(
         &mut self,
         size: u16,
-        accent: Rgba,
+        theme: &crate::theme::Theme,
         text: &TextEngine,
         initial: &str,
     ) -> Raster {
-        let colour = u32::from(accent.r) << 24
-            | u32::from(accent.g) << 16
-            | u32::from(accent.b) << 8
-            | u32::from(accent.a);
-        let key = (initial.to_string(), size, colour);
+        // Keyed on the paint as well as the letter, so a theme change is a
+        // different tile rather than a stale one.
+        let paint = format!("{:?}", theme.paints.placeholder);
+        let key = (initial.to_string(), size, paint);
         if let Some(cached) = self.placeholders.get(&key) {
             return cached.clone();
         }
 
-        let raster = placeholder(size, accent, text, initial);
+        let raster = placeholder(size, theme, text, initial);
         if self.placeholders.len() > 256 {
             self.placeholders.clear();
         }
@@ -619,39 +618,32 @@ fn scan_theme(root: &Path, name: &str) -> Option<PathBuf> {
 /// Fallback tile: a fully rounded tile in the accent colour with the
 /// application's initial, used when neither the window nor the theme has an
 /// icon. It uses the same corner roundness as the bar/dock hover pill.
-pub fn placeholder(size: u16, accent: Rgba, text: &TextEngine, initial: &str) -> Raster {
+/// The tile drawn for an application with no icon.
+///
+/// The tile's fill is a theme paint — a colour, a gradient or an asset — and the
+/// initial is drawn in the theme's placeholder foreground.
+pub fn placeholder(
+    size: u16,
+    theme: &crate::theme::Theme,
+    text: &TextEngine,
+    initial: &str,
+) -> Raster {
     let mut raster = Raster::new(size, size);
-
-    // The pixmap borrows the raster's buffer, so it lives in its own scope and
-    // ends before the text pass writes to the same bytes.
-    {
-        let mut pixmap = match raster.pixmap() {
-            Some(pixmap) => pixmap,
-            None => return raster,
-        };
-
-        let mut paint = resvg::tiny_skia::Paint::default();
-        paint.set_color(resvg::tiny_skia::Color::from_rgba8(
-            accent.r, accent.g, accent.b, 0xc0,
-        ));
-        paint.anti_alias = true;
-
-        let side = f32::from(size);
-        if let Some(path) = crate::theme::squircle_rect(0.0, 0.0, side, side) {
-            pixmap.fill_path(
-                &path,
-                &paint,
-                resvg::tiny_skia::FillRule::Winding,
-                resvg::tiny_skia::Transform::identity(),
-                None,
-            );
-        }
+    let side = f32::from(size);
+    if let Some(path) = crate::theme::squircle_rect(0.0, 0.0, side, side) {
+        theme.paint_path(
+            &mut raster,
+            (0.0, 0.0, side, side),
+            &path,
+            &theme.paints.placeholder,
+            theme.placeholder_background,
+            1.0,
+        );
     }
 
-    let side = f32::from(size);
-    let px = side * 0.5;
+    let px = side * theme.metrics.placeholder.font_scale as f32;
     let (text_width, _) = text.measure(initial, px);
-    let baseline = side / 2.0 + px * 0.36;
+    let baseline = side / 2.0 + px * theme.metrics.text_baseline as f32;
 
     text.draw(
         &mut raster,
@@ -659,12 +651,7 @@ pub fn placeholder(size: u16, accent: Rgba, text: &TextEngine, initial: &str) ->
         (side - text_width) / 2.0,
         baseline,
         px,
-        Rgba {
-            r: 0xff,
-            g: 0xff,
-            b: 0xff,
-            a: 0xff,
-        },
+        theme.placeholder_foreground,
     );
 
     raster

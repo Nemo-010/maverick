@@ -16,6 +16,12 @@ use anyhow::{Context, Result};
 use resvg::tiny_skia;
 use serde::Deserialize;
 
+pub use crate::metrics::{
+    Animations, AnimationsPatch, Bar, BarPatch, Calendar, CalendarPatch, Dock, DockPatch, Flash,
+    FlashPatch, Frame, FramePatch, Launcher, LauncherPatch, Metrics, MetricsPatch, Placeholder,
+    PlaceholderPatch, Popup, PopupPatch, Ring, RingPatch, Thumbnail, ThumbnailPatch,
+};
+
 const DEFAULT_BAR_BACKGROUND: &str = "#101418ff";
 const DEFAULT_BAR_FOREGROUND: &str = "#d8dee9";
 const DEFAULT_MENU_BACKGROUND: &str = "#101418f2";
@@ -56,6 +62,62 @@ pub struct ThemeConfig {
     /// Optional multiplier for the bar background's alpha, from 0.0 to 1.0.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background_opacity: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bar_foreground_dim: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bar_foreground_muted: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bar_foreground_disabled: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bar_foreground_off: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub menu_foreground_faint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub menu_foreground_dim: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub menu_foreground_muted: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub menu_foreground_quiet: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title_foreground_unfocused: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outline_top: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outline_bottom: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outline_top_focused: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outline_bottom_focused: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub divider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub panel_background: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scrollbar_track: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scrollbar_thumb: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placeholder_background: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placeholder_foreground: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title_tint_top: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title_tint_bottom: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pin_accent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ring: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ring_edge: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub calendar_today: Option<String>,
+    /// Painted surfaces: colour, gradient or SVG asset per element.
+    pub paint: PaintConfig,
+    /// Sizes and proportions: see [`Metrics`].
+    pub metrics: MetricsPatch,
+    /// Animation timings: see [`Animations`].
+    pub animation: AnimationsPatch,
 }
 
 impl Default for ThemeConfig {
@@ -73,6 +135,34 @@ impl Default for ThemeConfig {
             indicator_inactive: None,
             selection: None,
             background_opacity: None,
+            bar_foreground_dim: None,
+            bar_foreground_muted: None,
+            bar_foreground_disabled: None,
+            bar_foreground_off: None,
+            menu_foreground_faint: None,
+            menu_foreground_dim: None,
+            menu_foreground_muted: None,
+            menu_foreground_quiet: None,
+            title_foreground_unfocused: None,
+            outline_top: None,
+            outline_bottom: None,
+            outline_top_focused: None,
+            outline_bottom_focused: None,
+            divider: None,
+            panel_background: None,
+            scrollbar_track: None,
+            scrollbar_thumb: None,
+            placeholder_background: None,
+            placeholder_foreground: None,
+            title_tint_top: None,
+            title_tint_bottom: None,
+            pin_accent: None,
+            ring: None,
+            ring_edge: None,
+            calendar_today: None,
+            paint: PaintConfig::default(),
+            metrics: MetricsPatch::default(),
+            animation: AnimationsPatch::default(),
         }
     }
 }
@@ -85,6 +175,9 @@ struct ThemeManifest {
     name: Option<String>,
     author: Option<String>,
     colors: ThemeColors,
+    metrics: MetricsPatch,
+    animation: AnimationsPatch,
+    paint: PaintConfig,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -101,6 +194,31 @@ struct ThemeColors {
     indicator_inactive: Option<String>,
     selection: Option<String>,
     background_opacity: Option<f32>,
+    bar_foreground_dim: Option<String>,
+    bar_foreground_muted: Option<String>,
+    bar_foreground_disabled: Option<String>,
+    bar_foreground_off: Option<String>,
+    menu_foreground_faint: Option<String>,
+    menu_foreground_dim: Option<String>,
+    menu_foreground_muted: Option<String>,
+    menu_foreground_quiet: Option<String>,
+    title_foreground_unfocused: Option<String>,
+    outline_top: Option<String>,
+    outline_bottom: Option<String>,
+    outline_top_focused: Option<String>,
+    outline_bottom_focused: Option<String>,
+    divider: Option<String>,
+    panel_background: Option<String>,
+    scrollbar_track: Option<String>,
+    scrollbar_thumb: Option<String>,
+    placeholder_background: Option<String>,
+    placeholder_foreground: Option<String>,
+    title_tint_top: Option<String>,
+    title_tint_bottom: Option<String>,
+    pin_accent: Option<String>,
+    ring: Option<String>,
+    ring_edge: Option<String>,
+    calendar_today: Option<String>,
 }
 
 /// A rasterised image, premultiplied RGBA8, ready for `put_image`.
@@ -214,6 +332,191 @@ impl Rgba {
     }
 }
 
+/// What paints a themed surface: a flat colour, a gradient, or an SVG asset.
+///
+/// Every element that is not text accepts all three, because they answer
+/// different design questions: a colour is a palette decision, a gradient makes
+/// a surface feel lit, and an asset lets a theme ship artwork. Which one is used
+/// is configuration, never a constant in the drawing code.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Paint {
+    Colour(Rgba),
+    /// A linear gradient between two colours.
+    Gradient {
+        from: Rgba,
+        to: Rgba,
+        /// Degrees, clockwise from "top to bottom". The shipped vertical
+        /// gradient is 90 and is what a theme gets when it omits the angle.
+        angle: f32,
+    },
+    /// An SVG in the theme directory, rasterised to the element's own box.
+    /// A theme without that file gets the surface's fallback colour.
+    Asset(String),
+    /// The surface's artwork if the theme ships it, else the vector shape this
+    /// WM draws for it in code. This is what the full-surface backgrounds use,
+    /// so a theme with no assets still looks like the built-in one.
+    Builtin(String),
+}
+
+impl Paint {
+    /// The single colour a surface falls back to when its asset is not in the
+    /// theme directory, and when a caller needs one flat pixel.
+    fn flat(&self, fallback: Rgba) -> Rgba {
+        match self {
+            Paint::Colour(colour) => *colour,
+            Paint::Gradient { from, .. } => *from,
+            Paint::Asset(_) | Paint::Builtin(_) => fallback,
+        }
+    }
+}
+
+/// The configuration form of [`Paint`].
+///
+/// Either a colour string, or a table with exactly one of `color`, `from`/`to`
+/// or `asset`:
+///
+/// ```toml
+/// [paint]
+/// hover = "#d8dee928"
+/// selection = { from = "#4c9aff", to = "#2a6fd0", angle = 90.0 }
+/// placeholder = { asset = "placeholder" }
+/// ```
+#[derive(Debug, Clone, PartialEq, serde::Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PaintSpec {
+    Colour(String),
+    Table(PaintTable),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PaintTable {
+    pub color: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    /// Degrees, clockwise. Defaults to 90, top to bottom.
+    pub angle: Option<f32>,
+    /// An SVG file in the theme directory, without the extension.
+    pub asset: Option<String>,
+}
+
+impl Paint {
+    /// Resolve a configuration entry. `fallback` is the palette colour the
+    /// surface already has, so a theme that only sets colours needs no entry
+    /// here at all.
+    pub fn resolve(spec: Option<&PaintSpec>, fallback: Rgba) -> Result<Self> {
+        let Some(spec) = spec else {
+            return Ok(Paint::Colour(fallback));
+        };
+        match spec {
+            PaintSpec::Colour(text) => Ok(Paint::Colour(Rgba::parse(text)?)),
+            PaintSpec::Table(table) => {
+                if let Some(asset) = table.asset.as_ref().filter(|asset| !asset.is_empty()) {
+                    return Ok(Paint::Asset(asset.clone()));
+                }
+                let from = table
+                    .from
+                    .as_ref()
+                    .or(table.to.as_ref())
+                    .or(table.color.as_ref());
+                let Some(from) = from else {
+                    anyhow::bail!("a paint table needs `color`, `from`/`to` or `asset`");
+                };
+                let from = Rgba::parse(from)?;
+                let to = match table.to.as_ref() {
+                    Some(to) => Rgba::parse(to)?,
+                    // A table with only `color` is a flat colour.
+                    None if table.from.is_none() => return Ok(Paint::Colour(from)),
+                    None => from,
+                };
+                Ok(Paint::Gradient {
+                    from,
+                    to,
+                    angle: table.angle.unwrap_or(90.0),
+                })
+            }
+        }
+    }
+}
+
+/// The paints of every themed surface, resolved from `[paint]` and the palette.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Paints {
+    /// The bar's own background.
+    pub bar: Paint,
+    /// The launcher, menu cascade and calendar background.
+    pub menu: Paint,
+    /// The title strip of a window.
+    pub title: Paint,
+    /// Pill under a hovered bar or dock item.
+    pub hover: Paint,
+    /// Pill behind a selected launcher row.
+    pub selection: Paint,
+    /// Tile behind an application's initial when it has no icon.
+    pub placeholder: Paint,
+    /// Pill behind today's date.
+    pub today: Paint,
+    /// Running-application indicator.
+    pub indicator: Paint,
+    /// The same indicator for a window that is not focused.
+    pub indicator_inactive: Paint,
+    /// Scrollbar track and thumb.
+    pub scrollbar_track: Paint,
+    /// Scrollbar thumb.
+    pub scrollbar_thumb: Paint,
+    /// Button glyphs on a title bar.
+    pub button: Paint,
+    /// The start button's logo.
+    pub start: Paint,
+    /// The pin (always-on-top) indicator.
+    pub pin: Paint,
+}
+
+impl PaintConfig {
+    /// Layer `user` over `self`: every surface the user names wins, the rest
+    /// stay as the theme manifest set them.
+    fn merge(&self, user: &PaintConfig) -> PaintConfig {
+        let pick = |a: &Option<PaintSpec>, b: &Option<PaintSpec>| b.clone().or_else(|| a.clone());
+        PaintConfig {
+            bar: pick(&self.bar, &user.bar),
+            menu: pick(&self.menu, &user.menu),
+            title: pick(&self.title, &user.title),
+            hover: pick(&self.hover, &user.hover),
+            selection: pick(&self.selection, &user.selection),
+            placeholder: pick(&self.placeholder, &user.placeholder),
+            today: pick(&self.today, &user.today),
+            indicator: pick(&self.indicator, &user.indicator),
+            scrollbar_track: pick(&self.scrollbar_track, &user.scrollbar_track),
+            scrollbar_thumb: pick(&self.scrollbar_thumb, &user.scrollbar_thumb),
+            button: pick(&self.button, &user.button),
+            start: pick(&self.start, &user.start),
+            indicator_inactive: pick(&self.indicator_inactive, &user.indicator_inactive),
+            pin: pick(&self.pin, &user.pin),
+        }
+    }
+}
+
+/// What `[paint]` may name. Every field is optional; an absent one derives from
+/// the palette exactly as before.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PaintConfig {
+    pub bar: Option<PaintSpec>,
+    pub menu: Option<PaintSpec>,
+    pub title: Option<PaintSpec>,
+    pub hover: Option<PaintSpec>,
+    pub selection: Option<PaintSpec>,
+    pub placeholder: Option<PaintSpec>,
+    pub today: Option<PaintSpec>,
+    pub indicator: Option<PaintSpec>,
+    pub scrollbar_track: Option<PaintSpec>,
+    pub scrollbar_thumb: Option<PaintSpec>,
+    pub button: Option<PaintSpec>,
+    pub start: Option<PaintSpec>,
+    pub indicator_inactive: Option<PaintSpec>,
+    pub pin: Option<PaintSpec>,
+}
+
 /// Where the theme's assets live, plus the colours from the config.
 /// Rasterised assets kept at once. A dragged title bar asks for a new width on
 /// every motion event, and a 4K strip is around a megabyte, so the cache is
@@ -222,6 +525,17 @@ const THEME_CACHE_LIMIT: usize = 32;
 
 pub struct Theme {
     dir: Option<PathBuf>,
+    /// Rasters handed out through [`Theme::asset`]. Interior mutability, so a
+    /// surface painted from a `&Theme` can still rasterise its asset; `Rc`
+    /// shares the pixels instead of copying them per frame, and the entries
+    /// live in `shared_order` for the same bounded-LRU reason as `cache_order`.
+    shared: std::cell::RefCell<HashMap<(String, u16, u16), std::rc::Rc<Raster>>>,
+    shared_order: std::cell::RefCell<VecDeque<(String, u16, u16)>>,
+    /// Painted surfaces: colours, gradients and assets, resolved once at load.
+    pub paints: Paints,
+    /// The `[paint]` entries the paints were resolved from, kept so a reload
+    /// resolves from the same place instead of guessing.
+    pub paint_config: PaintConfig,
     cache: HashMap<(String, u16, u16), Raster>,
     cache_order: VecDeque<(String, u16, u16)>,
     /// Parsed SVG trees, reused when the same asset is rasterised at many
@@ -245,6 +559,61 @@ pub struct Theme {
     pub indicator_inactive: Rgba,
     /// Selected launcher row and similarly emphasised controls.
     pub selection: Rgba,
+    /// Secondary text: a layout name, a calendar arrow.
+    pub bar_foreground_dim: Rgba,
+    /// Lower-emphasis text: an inactive workspace number, a weekday label.
+    pub bar_foreground_muted: Rgba,
+    /// Text for a device that is present but not usable.
+    pub bar_foreground_disabled: Rgba,
+    /// Text for something the user switched off.
+    pub bar_foreground_off: Rgba,
+    /// Search-field placeholder text.
+    pub menu_foreground_faint: Rgba,
+    /// Menu text that is secondary but still readable.
+    /// Menu text that is prominent but not full strength.
+    pub menu_foreground_dim: Rgba,
+    /// Menu text that is secondary but still readable.
+    pub menu_foreground_muted: Rgba,
+    /// Days belonging to the neighbouring month.
+    pub menu_foreground_quiet: Rgba,
+    /// Title text of an unfocused window.
+    pub title_foreground_unfocused: Rgba,
+    /// Rim of an unfocused surface: top and bottom of the gradient.
+    pub outline_top: Rgba,
+    /// Bottom of the unfocused rim gradient.
+    pub outline_bottom: Rgba,
+    /// Rim of a focused window.
+    pub outline_top_focused: Rgba,
+    /// Bottom of the focused rim gradient.
+    pub outline_bottom_focused: Rgba,
+    /// Hairline that separates a list from its surroundings.
+    pub divider: Rgba,
+    /// Backing behind the launcher's letter column and section header.
+    pub panel_background: Rgba,
+    /// Scrollbar track.
+    pub scrollbar_track: Rgba,
+    /// Scrollbar thumb.
+    pub scrollbar_thumb: Rgba,
+    /// Tile behind an application's initial when it has no icon.
+    pub placeholder_background: Rgba,
+    /// That tile's initial.
+    pub placeholder_foreground: Rgba,
+    /// Accent wash over the title strip of a focused window: top and bottom.
+    pub title_tint_top: Rgba,
+    /// Bottom of that wash.
+    pub title_tint_bottom: Rgba,
+    /// Accent of the always-on-top indicator.
+    pub pin_accent: Rgba,
+    /// Ring drawn by a window pulse.
+    pub ring: Rgba,
+    /// Ring drawn along a frame's side and bottom bands.
+    pub ring_edge: Rgba,
+    /// Pill behind today's date.
+    pub calendar_today: Rgba,
+    /// Sizes and proportions for every surface.
+    pub metrics: Metrics,
+    /// Animation timings.
+    pub animations: Animations,
     pub corner_radius: u16,
     /// Opacity applied to the bar and title background SVGs.
     pub background_opacity: f32,
@@ -268,6 +637,21 @@ impl Theme {
                 "loaded theme manifest"
             );
         }
+        // Sizes and timings layer the same way the palette does: the built-in
+        // values first, then the theme's own, then the user's overrides.
+        let mut metrics = Metrics::default();
+        let mut animations = Animations::default();
+        let paints = match &manifest {
+            Some(manifest) => {
+                metrics.apply(&manifest.metrics);
+                animations.apply(&manifest.animation);
+                manifest.paint.merge(&config.paint)
+            }
+            None => config.paint.clone(),
+        };
+        metrics.apply(&config.metrics);
+        animations.apply(&config.animation);
+
         let colors = manifest.map(|manifest| manifest.colors).unwrap_or_default();
         let opacity = config
             .background_opacity
@@ -323,6 +707,167 @@ impl Theme {
         .unwrap_or_else(|| accent.with_alpha(0xb0));
         let selection =
             optional(config.selection.as_ref(), colors.selection.as_ref())?.unwrap_or(accent);
+
+        // Every remaining colour is derived from those unless the theme names
+        // one of its own. The derived value is the built-in one, so a theme
+        // that omits a key looks exactly like the built-in theme.
+        let derived = |user: Option<&String>,
+                       manifest: Option<&String>,
+                       base: Rgba,
+                       alpha: u8|
+         -> Result<Rgba> {
+            Ok(optional(user, manifest)?.unwrap_or_else(|| base.with_alpha(alpha)))
+        };
+        let bar_foreground_dim = derived(
+            config.bar_foreground_dim.as_ref(),
+            colors.bar_foreground_dim.as_ref(),
+            bar_foreground,
+            0xb0,
+        )?;
+        let bar_foreground_muted = derived(
+            config.bar_foreground_muted.as_ref(),
+            colors.bar_foreground_muted.as_ref(),
+            bar_foreground,
+            0x90,
+        )?;
+        let bar_foreground_disabled = derived(
+            config.bar_foreground_disabled.as_ref(),
+            colors.bar_foreground_disabled.as_ref(),
+            bar_foreground,
+            0x70,
+        )?;
+        let bar_foreground_off = derived(
+            config.bar_foreground_off.as_ref(),
+            colors.bar_foreground_off.as_ref(),
+            bar_foreground,
+            0x60,
+        )?;
+        let menu_foreground_faint = derived(
+            config.menu_foreground_faint.as_ref(),
+            colors.menu_foreground_faint.as_ref(),
+            menu_foreground,
+            0x80,
+        )?;
+        let menu_foreground_dim = derived(
+            config.menu_foreground_dim.as_ref(),
+            colors.menu_foreground_dim.as_ref(),
+            menu_foreground,
+            0xb0,
+        )?;
+        let menu_foreground_muted = derived(
+            config.menu_foreground_muted.as_ref(),
+            colors.menu_foreground_muted.as_ref(),
+            menu_foreground,
+            0x90,
+        )?;
+        let menu_foreground_quiet = derived(
+            config.menu_foreground_quiet.as_ref(),
+            colors.menu_foreground_quiet.as_ref(),
+            menu_foreground,
+            0x55,
+        )?;
+        let title_foreground_unfocused = derived(
+            config.title_foreground_unfocused.as_ref(),
+            colors.title_foreground_unfocused.as_ref(),
+            bar_foreground,
+            0xa0,
+        )?;
+        let outline_top = derived(
+            config.outline_top.as_ref(),
+            colors.outline_top.as_ref(),
+            bar_foreground,
+            0x48,
+        )?;
+        let outline_bottom = derived(
+            config.outline_bottom.as_ref(),
+            colors.outline_bottom.as_ref(),
+            bar_foreground,
+            0x28,
+        )?;
+        let outline_top_focused = derived(
+            config.outline_top_focused.as_ref(),
+            colors.outline_top_focused.as_ref(),
+            accent,
+            0x70,
+        )?;
+        let outline_bottom_focused = derived(
+            config.outline_bottom_focused.as_ref(),
+            colors.outline_bottom_focused.as_ref(),
+            accent,
+            0x38,
+        )?;
+        let divider = derived(
+            config.divider.as_ref(),
+            colors.divider.as_ref(),
+            bar_foreground,
+            0x20,
+        )?;
+        let panel_background = derived(
+            config.panel_background.as_ref(),
+            colors.panel_background.as_ref(),
+            menu_background,
+            0xf0,
+        )?;
+        let scrollbar_track = derived(
+            config.scrollbar_track.as_ref(),
+            colors.scrollbar_track.as_ref(),
+            bar_foreground,
+            0x28,
+        )?;
+        let scrollbar_thumb = derived(
+            config.scrollbar_thumb.as_ref(),
+            colors.scrollbar_thumb.as_ref(),
+            accent,
+            0xb0,
+        )?;
+        let placeholder_background = derived(
+            config.placeholder_background.as_ref(),
+            colors.placeholder_background.as_ref(),
+            accent,
+            0xc0,
+        )?;
+        let placeholder_foreground = optional(
+            config.placeholder_foreground.as_ref(),
+            colors.placeholder_foreground.as_ref(),
+        )?
+        .unwrap_or(Rgba {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 0xff,
+        });
+        let title_tint_top = derived(
+            config.title_tint_top.as_ref(),
+            colors.title_tint_top.as_ref(),
+            accent,
+            0x18,
+        )?;
+        let title_tint_bottom = derived(
+            config.title_tint_bottom.as_ref(),
+            colors.title_tint_bottom.as_ref(),
+            accent,
+            0x04,
+        )?;
+        let pin_accent = derived(
+            config.pin_accent.as_ref(),
+            colors.pin_accent.as_ref(),
+            accent,
+            0xff,
+        )?;
+        let ring = derived(config.ring.as_ref(), colors.ring.as_ref(), accent, 220)?;
+        let ring_edge = derived(
+            config.ring_edge.as_ref(),
+            colors.ring_edge.as_ref(),
+            accent,
+            230,
+        )?;
+        let calendar_today = derived(
+            config.calendar_today.as_ref(),
+            colors.calendar_today.as_ref(),
+            accent,
+            0x60,
+        )?;
+
         let gradient = |base: Rgba| -> (Rgba, Rgba) {
             let white = Rgba {
                 r: 255,
@@ -346,6 +891,25 @@ impl Theme {
 
         let mut theme = Self {
             dir,
+            shared: std::cell::RefCell::new(HashMap::new()),
+            shared_order: std::cell::RefCell::new(VecDeque::new()),
+            paint_config: config.paint.clone(),
+            paints: Paints {
+                bar: Paint::Colour(bar_background),
+                menu: Paint::Colour(menu_background),
+                title: Paint::Colour(bar_background),
+                hover: Paint::Colour(hover_background),
+                selection: Paint::Colour(selection),
+                placeholder: Paint::Colour(placeholder_background),
+                today: Paint::Colour(calendar_today),
+                indicator: Paint::Colour(indicator),
+                indicator_inactive: Paint::Colour(indicator_inactive),
+                scrollbar_track: Paint::Colour(scrollbar_track),
+                scrollbar_thumb: Paint::Colour(scrollbar_thumb),
+                button: Paint::Colour(bar_foreground),
+                start: Paint::Colour(accent),
+                pin: Paint::Colour(pin_accent),
+            },
             cache: HashMap::new(),
             cache_order: VecDeque::new(),
             svg_trees: HashMap::new(),
@@ -363,9 +927,38 @@ impl Theme {
             indicator,
             indicator_inactive,
             selection,
+            bar_foreground_dim,
+            bar_foreground_muted,
+            bar_foreground_disabled,
+            bar_foreground_off,
+            menu_foreground_faint,
+            menu_foreground_dim,
+            menu_foreground_muted,
+            menu_foreground_quiet,
+            title_foreground_unfocused,
+            outline_top,
+            outline_bottom,
+            outline_top_focused,
+            outline_bottom_focused,
+            divider,
+            panel_background,
+            scrollbar_track,
+            scrollbar_thumb,
+            placeholder_background,
+            placeholder_foreground,
+            title_tint_top,
+            title_tint_bottom,
+            pin_accent,
+            ring,
+            ring_edge,
+            calendar_today,
+            metrics,
+            animations,
             corner_radius,
             background_opacity: opacity,
         };
+
+        theme.resolve_paints(&paints)?;
 
         if !composited {
             theme.bar_background = theme.bar_background.with_alpha(0xff);
@@ -380,22 +973,295 @@ impl Theme {
         Ok(theme)
     }
 
-    pub fn outline_top(&self) -> Rgba {
-        self.bar_foreground.with_alpha(0x48)
+    /// Resolve `[paint]` into concrete paints, falling back to the palette.
+    ///
+    /// The default for a surface that ships artwork is that artwork: a theme
+    /// that has `hover.svg` gets it, and one that does not gets the palette
+    /// colour. That is exactly the behaviour before paints were configurable,
+    /// so the shipped theme renders identically either way.
+    fn resolve_paints(&mut self, config: &PaintConfig) -> Result<()> {
+        let shader = |user: Option<&PaintSpec>, fallback: Rgba, asset: &str| -> Result<Paint> {
+            match user {
+                Some(spec) => Paint::resolve(Some(spec), fallback),
+                None if self.has_asset(asset) => Ok(Paint::Asset(asset.to_string())),
+                None => Ok(Paint::Colour(fallback)),
+            }
+        };
+
+        let background = |user: Option<&PaintSpec>, name: &str| -> Result<Paint> {
+            match user {
+                Some(spec) => Paint::resolve(Some(spec), self.bar_background),
+                // A full-surface background keeps its built-in vector shape
+                // when the theme ships no artwork for it.
+                None => Ok(Paint::Builtin(name.to_string())),
+            }
+        };
+
+        self.paints = Paints {
+            bar: background(config.bar.as_ref(), "bar")?,
+            menu: background(config.menu.as_ref(), "menu")?,
+            title: background(config.title.as_ref(), "title")?,
+            hover: shader(config.hover.as_ref(), self.hover_background, "hover")?,
+            selection: shader(config.selection.as_ref(), self.selection, "selection")?,
+            placeholder: shader(
+                config.placeholder.as_ref(),
+                self.placeholder_background,
+                "placeholder",
+            )?,
+            today: shader(config.today.as_ref(), self.calendar_today, "today")?,
+            indicator: shader(config.indicator.as_ref(), self.indicator, "indicator")?,
+            indicator_inactive: shader(
+                config.indicator_inactive.as_ref(),
+                self.indicator_inactive,
+                "indicator-inactive",
+            )?,
+            scrollbar_track: shader(
+                config.scrollbar_track.as_ref(),
+                self.scrollbar_track,
+                "scrollbar-track",
+            )?,
+            scrollbar_thumb: shader(
+                config.scrollbar_thumb.as_ref(),
+                self.scrollbar_thumb,
+                "scrollbar-thumb",
+            )?,
+            button: shader(config.button.as_ref(), self.bar_foreground, "button")?,
+            start: shader(config.start.as_ref(), self.accent, "start")?,
+            pin: shader(config.pin.as_ref(), self.pin_accent, "pin")?,
+        };
+        Ok(())
     }
 
-    pub fn outline_bottom(&self) -> Rgba {
-        // Still visible on a dark surface: the rim fades down, but does not
-        // disappear into the background at the bottom.
-        self.bar_foreground.with_alpha(0x28)
+    /// Rasterise a theme SVG at exactly `width` x `height`, shared.
+    ///
+    /// Unlike [`Theme::image`] this needs only `&self`, which is what lets a
+    /// surface painted from a borrowed theme rasterise its own artwork. The
+    /// pixels are shared through `Rc`, not copied per frame.
+    pub fn asset(&self, name: &str, width: u16, height: u16) -> Option<std::rc::Rc<Raster>> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let key = (name.to_string(), width, height);
+        if self.shared.borrow().contains_key(&key) {
+            // Touch the entry so a size that is used every frame stays in the
+            // bounded cache while a resize sweep's intermediate widths fall out.
+            let mut order = self.shared_order.borrow_mut();
+            if let Some(position) = order.iter().position(|entry| entry == &key) {
+                if let Some(entry) = order.remove(position) {
+                    order.push_back(entry);
+                }
+            }
+            drop(order);
+            return self.shared.borrow().get(&key).cloned();
+        }
+
+        let mut raster = Raster::new(width, height);
+        if !self.render_shared(name, width, height, &mut raster) {
+            return None;
+        }
+
+        let raster = std::rc::Rc::new(raster);
+        self.shared.borrow_mut().insert(key.clone(), raster.clone());
+        let mut order = self.shared_order.borrow_mut();
+        order.push_back(key.clone());
+        while order.len() > THEME_CACHE_LIMIT {
+            if let Some(oldest) = order.pop_front() {
+                self.shared.borrow_mut().remove(&oldest);
+            }
+        }
+        drop(order);
+        Some(raster)
     }
 
-    pub fn outline_top_focused(&self) -> Rgba {
-        self.accent.with_alpha(0x70)
+    /// An owned raster with `paint` applied at `width` x `height`.
+    ///
+    /// For surfaces the caller then draws into (a menu, a title strip), as
+    /// opposed to [`Theme::paint_rect`] which composites onto an existing
+    /// canvas.
+    pub fn surface(&mut self, paint: &Paint, width: u16, height: u16, fallback: Rgba) -> Raster {
+        match paint {
+            Paint::Asset(name) | Paint::Builtin(name) => match self.image(name, width, height) {
+                Some(raster) => raster,
+                None => {
+                    let mut raster = Raster::new(width, height);
+                    fill_rect_opacity(&mut raster, 0, 0, width, height, fallback, 1.0);
+                    raster
+                }
+            },
+            other => {
+                let mut raster = Raster::new(width, height);
+                self.paint_rect(
+                    &mut raster,
+                    0.0,
+                    0.0,
+                    f32::from(width),
+                    f32::from(height),
+                    other,
+                    fallback,
+                    1.0,
+                );
+                raster
+            }
+        }
     }
 
-    pub fn outline_bottom_focused(&self) -> Rgba {
-        self.accent.with_alpha(0x38)
+    /// The surface's artwork, or the vector shape drawn for it in code.
+    ///
+    /// This is what [`Theme::image`] has always answered with, exposed for the
+    /// paint paths so `Paint::Builtin` and `image()` cannot disagree.
+    pub fn asset_or_shape(
+        &self,
+        name: &str,
+        width: u16,
+        height: u16,
+    ) -> Option<std::rc::Rc<Raster>> {
+        if let Some(raster) = self.asset(name, width, height) {
+            return Some(raster);
+        }
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let key = (name.to_string(), width, height);
+        if let Some(cached) = self.shared.borrow().get(&key).cloned() {
+            return Some(cached);
+        }
+        let mut raster = Raster::new(width, height);
+        self.draw_fallback(name, &mut raster);
+        let raster = std::rc::Rc::new(raster);
+        self.shared.borrow_mut().insert(key.clone(), raster.clone());
+        let mut order = self.shared_order.borrow_mut();
+        order.push_back(key);
+        while order.len() > THEME_CACHE_LIMIT {
+            if let Some(oldest) = order.pop_front() {
+                self.shared.borrow_mut().remove(&oldest);
+            }
+        }
+        drop(order);
+        Some(raster)
+    }
+
+    /// Rasterise `name` into `raster`, if the theme has it and it parses.
+    fn render_shared(&self, name: &str, width: u16, height: u16, raster: &mut Raster) -> bool {
+        let Some(dir) = self.dir.as_ref() else {
+            return false;
+        };
+        let Ok(bytes) = std::fs::read(dir.join(format!("{name}.svg"))) else {
+            return false;
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return false;
+        };
+        let text = self.expand_tokens(text);
+        let options = resvg::usvg::Options {
+            style_sheet: Some(self.stylesheet()),
+            ..Default::default()
+        };
+        let Ok(tree) = resvg::usvg::Tree::from_str(&text, &options) else {
+            return false;
+        };
+        let size = tree.size();
+        if size.width() <= 0.0 || size.height() <= 0.0 {
+            return false;
+        }
+        let transform = tiny_skia::Transform::from_scale(
+            f32::from(width) / size.width(),
+            f32::from(height) / size.height(),
+        );
+        let Some(mut pixmap) = raster.pixmap() else {
+            return false;
+        };
+        resvg::render(&tree, transform, &mut pixmap);
+        true
+    }
+
+    /// Fill `x, y, width, height` with a paint.
+    ///
+    /// A gradient runs along the paint's own angle across that box; an asset is
+    /// rasterised at exactly that box, so the element's geometry is the size the
+    /// artwork is drawn at and no theme needs to know any pixel size.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_rect(
+        &self,
+        canvas: &mut Raster,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        paint: &Paint,
+        fallback: Rgba,
+        opacity: f32,
+    ) {
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let (w, h) = (
+            width.round().max(1.0) as u16,
+            height.round().max(1.0) as u16,
+        );
+
+        match paint {
+            Paint::Colour(colour) => {
+                fill_rect_opacity(canvas, x as i32, y as i32, w, h, *colour, opacity);
+            }
+            Paint::Gradient { from, to, angle } => {
+                paint_linear_gradient(canvas, x, y, width, height, *from, *to, *angle, opacity);
+            }
+            Paint::Asset(name) => match self.asset(name, w, h) {
+                Some(raster) => blit_raster(canvas, &raster, x as i32, y as i32, opacity),
+                // The theme names artwork it does not ship: the element still
+                // needs a fill, so it gets its palette colour.
+                None => fill_rect_opacity(
+                    canvas,
+                    x as i32,
+                    y as i32,
+                    w,
+                    h,
+                    paint.flat(fallback),
+                    opacity,
+                ),
+            },
+            Paint::Builtin(name) => match self.asset_or_shape(name, w, h) {
+                Some(raster) => blit_raster(canvas, &raster, x as i32, y as i32, opacity),
+                None => fill_rect_opacity(canvas, x as i32, y as i32, w, h, fallback, opacity),
+            },
+        }
+    }
+
+    /// Fill a shape with a paint, for a surface whose outline is a path (a
+    /// pill, a squircle, an indicator dot).
+    ///
+    /// An asset defines its own shape, so it is blitted into the path's box
+    /// instead of being clipped to the path: artwork that is not a squircle is
+    /// a legitimate answer for a theme.
+    pub fn paint_path(
+        &self,
+        canvas: &mut Raster,
+        bounds: (f32, f32, f32, f32),
+        path: &tiny_skia::Path,
+        paint: &Paint,
+        fallback: Rgba,
+        opacity: f32,
+    ) {
+        let (x, y, width, height) = bounds;
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        match paint {
+            Paint::Asset(_) | Paint::Builtin(_) => {
+                self.paint_rect(canvas, x, y, width, height, paint, fallback, opacity)
+            }
+            Paint::Colour(colour) => {
+                fill_path_colour(canvas, path, *colour, opacity);
+            }
+            Paint::Gradient { from, to, angle } => {
+                let Some(shader) =
+                    gradient_shader(x, y, width, height, *from, *to, *angle, opacity)
+                else {
+                    return;
+                };
+                fill_path_shader(canvas, path, &shader);
+            }
+        }
     }
 
     /// Whether the selected theme ships this SVG asset. Callers that have a
@@ -495,7 +1361,7 @@ impl Theme {
     /// the file itself depend on Maverick.
     fn stylesheet(&self) -> String {
         format!(
-            ".mv-fill-bar-bg{{fill:{bar_bg}}}             .mv-stop-bar-bg{{stop-color:{bar_bg}}}             .mv-stop-bar-top{{stop-color:{bar_top}}}             .mv-stop-bar-bottom{{stop-color:{bar_bottom}}}             .mv-fill-bar-fg{{fill:{bar_fg}}}             .mv-stroke-bar-fg{{stroke:{bar_fg}}}             .mv-fill-menu-bg{{fill:{menu_bg};fill-opacity:{menu_alpha}}}             .mv-stop-menu-bg{{stop-color:{menu_bg}}}             .mv-stop-menu-top{{stop-color:{menu_top}}}             .mv-stop-menu-bottom{{stop-color:{menu_bottom}}}             .mv-fill-menu-fg{{fill:{menu_fg}}}             .mv-stroke-menu-fg{{stroke:{menu_fg}}}             .mv-fill-accent{{fill:{accent}}}             .mv-fill-border{{fill:{border}}}             .mv-stroke-border{{stroke:{border}}}             .mv-fill-hover{{fill:{hover_bg};fill-opacity:{hover_alpha}}}             .mv-fill-indicator{{fill:{indicator}}}             .mv-fill-indicator-inactive{{fill:{indicator_inactive};fill-opacity:{indicator_inactive_alpha}}}             .mv-fill-selection{{fill:{selection};fill-opacity:{selection_alpha}}}             .mv-stroke-selection{{stroke:{selection}}}",
+            ".mv-fill-bar-bg{{fill:{bar_bg}}}             .mv-stop-bar-bg{{stop-color:{bar_bg}}}             .mv-stop-bar-top{{stop-color:{bar_top}}}             .mv-stop-bar-bottom{{stop-color:{bar_bottom}}}             .mv-fill-bar-fg{{fill:{bar_fg}}}             .mv-stroke-bar-fg{{stroke:{bar_fg}}}             .mv-fill-menu-bg{{fill:{menu_bg};fill-opacity:{menu_alpha}}}             .mv-stop-menu-bg{{stop-color:{menu_bg}}}             .mv-stop-menu-top{{stop-color:{menu_top}}}             .mv-stop-menu-bottom{{stop-color:{menu_bottom}}}             .mv-fill-menu-fg{{fill:{menu_fg}}}             .mv-stroke-menu-fg{{stroke:{menu_fg}}}             .mv-fill-accent{{fill:{accent}}}             .mv-fill-border{{fill:{border}}}             .mv-stroke-border{{stroke:{border}}}             .mv-fill-hover{{fill:{hover_bg};fill-opacity:{hover_alpha}}}             .mv-fill-indicator{{fill:{indicator}}}             .mv-fill-indicator-inactive{{fill:{indicator_inactive};fill-opacity:{indicator_inactive_alpha}}}             .mv-fill-selection{{fill:{selection};fill-opacity:{selection_alpha}}}             .mv-stroke-selection{{stroke:{selection}}}             .mv-fill-bar-dim{{fill:{bar_dim}}}             .mv-fill-bar-muted{{fill:{bar_muted}}}             .mv-fill-bar-disabled{{fill:{bar_disabled}}}             .mv-fill-bar-off{{fill:{bar_off}}}             .mv-fill-menu-faint{{fill:{menu_faint}}}             .mv-fill-menu-dim{{fill:{menu_dim}}}             .mv-fill-menu-muted{{fill:{menu_muted}}}             .mv-fill-menu-quiet{{fill:{menu_quiet}}}             .mv-fill-title-unfocused{{fill:{title_unfocused}}}             .mv-stroke-outline-top{{stroke:{outline_top}}}             .mv-stroke-outline-bottom{{stroke:{outline_bottom}}}             .mv-stroke-outline-top-focused{{stroke:{outline_top_focused}}}             .mv-stroke-outline-bottom-focused{{stroke:{outline_bottom_focused}}}             .mv-fill-divider{{fill:{divider}}}             .mv-fill-panel{{fill:{panel}}}             .mv-fill-scrollbar-track{{fill:{scrollbar_track}}}             .mv-fill-scrollbar-thumb{{fill:{scrollbar_thumb}}}             .mv-fill-placeholder{{fill:{placeholder_bg}}}             .mv-fill-placeholder-fg{{fill:{placeholder_fg}}}             .mv-fill-title-tint-top{{fill:{title_tint_top}}}             .mv-fill-title-tint-bottom{{fill:{title_tint_bottom}}}             .mv-fill-pin{{fill:{pin_accent}}}             .mv-stroke-ring{{stroke:{ring}}}             .mv-fill-ring{{fill:{ring}}}             .mv-fill-ring-edge{{fill:{ring_edge}}}             .mv-fill-calendar-today{{fill:{calendar_today}}}",
             bar_bg = self.bar_background.hex6(),
             bar_top = self.bar_background_top.hex6(),
             bar_bottom = self.bar_background_bottom.hex6(),
@@ -514,6 +1380,31 @@ impl Theme {
             indicator_inactive_alpha = self.indicator_inactive.alpha(),
             selection = self.selection.hex6(),
             selection_alpha = self.selection.alpha(),
+            bar_dim = self.bar_foreground_dim.hex6(),
+            bar_muted = self.bar_foreground_muted.hex6(),
+            bar_disabled = self.bar_foreground_disabled.hex6(),
+            bar_off = self.bar_foreground_off.hex6(),
+            menu_faint = self.menu_foreground_faint.hex6(),
+            menu_dim = self.menu_foreground_dim.hex6(),
+            menu_muted = self.menu_foreground_muted.hex6(),
+            menu_quiet = self.menu_foreground_quiet.hex6(),
+            title_unfocused = self.title_foreground_unfocused.hex6(),
+            outline_top = self.outline_top.hex6(),
+            outline_bottom = self.outline_bottom.hex6(),
+            outline_top_focused = self.outline_top_focused.hex6(),
+            outline_bottom_focused = self.outline_bottom_focused.hex6(),
+            divider = self.divider.hex6(),
+            panel = self.panel_background.hex6(),
+            scrollbar_track = self.scrollbar_track.hex6(),
+            scrollbar_thumb = self.scrollbar_thumb.hex6(),
+            placeholder_bg = self.placeholder_background.hex6(),
+            placeholder_fg = self.placeholder_foreground.hex6(),
+            title_tint_top = self.title_tint_top.hex6(),
+            title_tint_bottom = self.title_tint_bottom.hex6(),
+            pin_accent = self.pin_accent.hex6(),
+            ring = self.ring.hex6(),
+            ring_edge = self.ring_edge.hex6(),
+            calendar_today = self.calendar_today.hex6(),
         )
     }
 
@@ -538,6 +1429,34 @@ impl Theme {
             ("indicator", self.indicator),
             ("indicator_inactive", self.indicator_inactive),
             ("selection", self.selection),
+            ("bar_foreground_dim", self.bar_foreground_dim),
+            ("bar_foreground_muted", self.bar_foreground_muted),
+            ("bar_foreground_disabled", self.bar_foreground_disabled),
+            ("bar_foreground_off", self.bar_foreground_off),
+            ("menu_foreground_faint", self.menu_foreground_faint),
+            ("menu_foreground_dim", self.menu_foreground_dim),
+            ("menu_foreground_muted", self.menu_foreground_muted),
+            ("menu_foreground_quiet", self.menu_foreground_quiet),
+            (
+                "title_foreground_unfocused",
+                self.title_foreground_unfocused,
+            ),
+            ("outline_top", self.outline_top),
+            ("outline_bottom", self.outline_bottom),
+            ("outline_top_focused", self.outline_top_focused),
+            ("outline_bottom_focused", self.outline_bottom_focused),
+            ("divider", self.divider),
+            ("panel_background", self.panel_background),
+            ("scrollbar_track", self.scrollbar_track),
+            ("scrollbar_thumb", self.scrollbar_thumb),
+            ("placeholder_background", self.placeholder_background),
+            ("placeholder_foreground", self.placeholder_foreground),
+            ("title_tint_top", self.title_tint_top),
+            ("title_tint_bottom", self.title_tint_bottom),
+            ("pin_accent", self.pin_accent),
+            ("ring", self.ring),
+            ("ring_edge", self.ring_edge),
+            ("calendar_today", self.calendar_today),
         ] {
             out = out.replace(&format!("{{{{{name}}}}}"), &colour.hex6());
         }
@@ -550,6 +1469,10 @@ impl Theme {
                 &self.indicator_inactive.alpha(),
             )
             .replace("{{selection_alpha}}", &self.selection.alpha())
+            .replace("{{outline_top_alpha}}", &self.outline_top.alpha())
+            .replace("{{outline_bottom_alpha}}", &self.outline_bottom.alpha())
+            .replace("{{panel_alpha}}", &self.panel_background.alpha())
+            .replace("{{divider_alpha}}", &self.divider.alpha())
     }
 
     /// Shapes drawn in code, used when the theme has no SVG for something.
@@ -726,13 +1649,6 @@ pub fn squircle_rect(x: f32, y: f32, w: f32, h: f32) -> Option<tiny_skia::Path> 
     }
     builder.close();
     builder.finish()
-}
-
-/// The colour of the thin inner rim on menus, popups and frames. The Meego
-/// icon uses a white-to-black gradient at 25%; the gradient is intentionally
-/// left out here, but the rim itself is part of the visual language.
-pub fn outline_colour(theme: &Theme) -> Rgba {
-    theme.bar_foreground.with_alpha(0x40)
 }
 
 /// Which edge of a surface is attached to its parent/bar. Attached edges must
@@ -1187,6 +2103,301 @@ pub fn raster_region(raster: &Raster, x: i32, y: i32, width: u16, height: u16) -
     data
 }
 
+/// Fill a rectangle with a flat colour at a given opacity.
+///
+/// The primitive every paint path falls back to. Written once here so the bar,
+/// the dock, the menus and the decorations cannot disagree about what "opacity
+/// 0.7 of this colour" means.
+pub fn fill_rect_opacity(
+    canvas: &mut Raster,
+    x: i32,
+    y: i32,
+    width: u16,
+    height: u16,
+    colour: Rgba,
+    opacity: f32,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let factor = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+    if factor == 0 {
+        return;
+    }
+    let scale = |channel: u8| -> u8 { div255(u32::from(channel) * factor) as u8 };
+    let (r, g, b) = (scale(colour.r), scale(colour.g), scale(colour.b));
+    let a = scale(colour.a);
+
+    // Premultiplied source over the destination, row by row.
+    let canvas_width = usize::from(canvas.width);
+    let height_px = usize::from(canvas.height);
+    let left = x.max(0) as usize;
+    let right = (x + i32::from(width)).min(canvas_width as i32).max(0) as usize;
+    if left >= right {
+        return;
+    }
+    for row in 0..usize::from(height) {
+        let py = y + row as i32;
+        if py < 0 {
+            continue;
+        }
+        let py = py as usize;
+        if py >= height_px {
+            break;
+        }
+        let base = (py * canvas_width + left) * 4;
+        for column in 0..(right - left) {
+            let at = base + column * 4;
+            let inv = 255 - u32::from(a);
+            canvas.data[at] = (u32::from(r) + div255(u32::from(canvas.data[at]) * inv)) as u8;
+            canvas.data[at + 1] =
+                (u32::from(g) + div255(u32::from(canvas.data[at + 1]) * inv)) as u8;
+            canvas.data[at + 2] =
+                (u32::from(b) + div255(u32::from(canvas.data[at + 2]) * inv)) as u8;
+            canvas.data[at + 3] =
+                (u32::from(a) + div255(u32::from(canvas.data[at + 3]) * inv)) as u8;
+        }
+    }
+}
+
+/// A linear gradient shader across a box, at an angle in degrees clockwise from
+/// top-to-bottom.
+#[allow(clippy::too_many_arguments)]
+fn gradient_shader(
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    from: Rgba,
+    to: Rgba,
+    angle: f32,
+    opacity: f32,
+) -> Option<tiny_skia::Shader<'static>> {
+    let factor = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let scale = |colour: Rgba| -> tiny_skia::Color {
+        let a = div255(u32::from(colour.a) * factor) as u8;
+        let premultiply = |channel: u8| div255(div255(u32::from(channel) * factor) * u32::from(a));
+        tiny_skia::Color::from_rgba8(
+            premultiply(colour.r) as u8,
+            premultiply(colour.g) as u8,
+            premultiply(colour.b) as u8,
+            a,
+        )
+    };
+
+    // The gradient axis runs through the centre of the box along `angle`.
+    let radians = angle.to_radians();
+    let (dx, dy) = (radians.sin(), -radians.cos());
+    let half = (dx.abs() * width + dy.abs() * height) / 2.0;
+    let cx = x + width / 2.0;
+    let cy = y + height / 2.0;
+    tiny_skia::LinearGradient::new(
+        tiny_skia::Point::from_xy(cx - dx * half, cy - dy * half),
+        tiny_skia::Point::from_xy(cx + dx * half, cy + dy * half),
+        vec![
+            tiny_skia::GradientStop::new(0.0, scale(from)),
+            tiny_skia::GradientStop::new(1.0, scale(to)),
+        ],
+        tiny_skia::SpreadMode::Pad,
+        tiny_skia::Transform::identity(),
+    )
+}
+
+/// Fill a box with a linear gradient.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_linear_gradient(
+    canvas: &mut Raster,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    from: Rgba,
+    to: Rgba,
+    angle: f32,
+    opacity: f32,
+) {
+    let Some(shader) = gradient_shader(x, y, width, height, from, to, angle, opacity) else {
+        return;
+    };
+    let Some(rect) = tiny_skia::Rect::from_xywh(x, y, width.max(1.0), height.max(1.0)) else {
+        return;
+    };
+    let Some(mut pixmap) = canvas.pixmap() else {
+        return;
+    };
+    let paint = tiny_skia::Paint {
+        shader,
+        anti_alias: false,
+        ..Default::default()
+    };
+    pixmap.fill_rect(rect, &paint, tiny_skia::Transform::identity(), None);
+}
+
+fn fill_path_colour(canvas: &mut Raster, path: &tiny_skia::Path, colour: Rgba, opacity: f32) {
+    let factor = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let scale = |channel: u8| div255(u32::from(channel) * factor) as u8;
+    let a = scale(colour.a);
+    if a == 0 {
+        return;
+    }
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color(tiny_skia::Color::from_rgba8(
+        scale(colour.r),
+        scale(colour.g),
+        scale(colour.b),
+        a,
+    ));
+    paint.anti_alias = true;
+    let Some(mut pixmap) = canvas.pixmap() else {
+        return;
+    };
+    pixmap.fill_path(
+        path,
+        &paint,
+        tiny_skia::FillRule::Winding,
+        tiny_skia::Transform::identity(),
+        None,
+    );
+}
+
+fn fill_path_shader(
+    canvas: &mut Raster,
+    path: &tiny_skia::Path,
+    shader: &tiny_skia::Shader<'static>,
+) {
+    let paint = tiny_skia::Paint {
+        shader: shader.clone(),
+        anti_alias: true,
+        ..Default::default()
+    };
+    let Some(mut pixmap) = canvas.pixmap() else {
+        return;
+    };
+    pixmap.fill_path(
+        path,
+        &paint,
+        tiny_skia::FillRule::Winding,
+        tiny_skia::Transform::identity(),
+        None,
+    );
+}
+
+/// The press pulse: a disc that grows and fades, with a brighter ring inside
+/// it.
+///
+/// One implementation for the bar, the dock and the title buttons. It used to be
+/// three copies of the same arithmetic, which is three chances for them to
+/// drift apart.
+pub fn draw_click_flash(
+    canvas: &mut Raster,
+    point: (i32, i32),
+    scale: f64,
+    progress: f32,
+    colour: Rgba,
+    flash: &crate::metrics::Flash,
+) {
+    let progress = progress.clamp(0.0, 1.0);
+    let fade = (1.0 - progress).powf(flash.fade_exponent as f32);
+    let alpha = (f32::from(flash.disc_alpha) * fade) as u8;
+    let radius = ((flash.radius_from as f32
+        + (flash.radius_to - flash.radius_from) as f32 * progress)
+        * scale as f32)
+        .max(1.0);
+
+    let Some(mut pixmap) = canvas.pixmap() else {
+        return;
+    };
+    let Some(path) = tiny_skia::PathBuilder::from_circle(point.0 as f32, point.1 as f32, radius)
+    else {
+        return;
+    };
+
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color(tiny_skia::Color::from_rgba8(
+        colour.r, colour.g, colour.b, alpha,
+    ));
+    paint.anti_alias = true;
+    pixmap.fill_path(
+        &path,
+        &paint,
+        tiny_skia::FillRule::Winding,
+        tiny_skia::Transform::identity(),
+        None,
+    );
+
+    let inner = radius * flash.ring_ratio as f32;
+    let Some(ring) = tiny_skia::PathBuilder::from_circle(point.0 as f32, point.1 as f32, inner)
+    else {
+        return;
+    };
+    let mut ring_paint = tiny_skia::Paint::default();
+    ring_paint.set_color(tiny_skia::Color::from_rgba8(
+        colour.r,
+        colour.g,
+        colour.b,
+        (f32::from(flash.ring_alpha) * fade) as u8,
+    ));
+    ring_paint.anti_alias = true;
+    let stroke = tiny_skia::Stroke {
+        width: (flash.ring_width as f32 * scale as f32).max(1.0),
+        ..Default::default()
+    };
+    pixmap.stroke_path(
+        &ring,
+        &ring_paint,
+        &stroke,
+        tiny_skia::Transform::identity(),
+        None,
+    );
+}
+
+/// Composite a whole raster onto a canvas at a position, at a given opacity.
+pub fn blit_raster(canvas: &mut Raster, source: &Raster, x: i32, y: i32, opacity: f32) {
+    let tw = i32::from(canvas.width);
+    let th = i32::from(canvas.height);
+    let sw = i32::from(source.width);
+    let sh = i32::from(source.height);
+    let left = x.max(0);
+    let top = y.max(0);
+    let right = (x + sw).min(tw);
+    let bottom = (y + sh).min(th);
+    if left >= right || top >= bottom {
+        return;
+    }
+    let opacity = opacity.clamp(0.0, 1.0);
+    let factor = (opacity * 255.0).round() as u32;
+    if factor == 0 {
+        return;
+    }
+
+    for row in top..bottom {
+        let src_row = (row - y) * sw;
+        let dst_row = row * tw;
+        for column in left..right {
+            let at = ((src_row + (column - x)) * 4) as usize;
+            let to = ((dst_row + column) * 4) as usize;
+            let mut a = u32::from(source.data[at + 3]);
+            if a == 0 {
+                continue;
+            }
+            let mut r = u32::from(source.data[at]);
+            let mut g = u32::from(source.data[at + 1]);
+            let mut b = u32::from(source.data[at + 2]);
+            if factor < 255 {
+                a = div255(a * factor);
+                r = div255(r * factor);
+                g = div255(g * factor);
+                b = div255(b * factor);
+            }
+            let inv = 255 - a;
+            canvas.data[to] = (r + div255(u32::from(canvas.data[to]) * inv)) as u8;
+            canvas.data[to + 1] = (g + div255(u32::from(canvas.data[to + 1]) * inv)) as u8;
+            canvas.data[to + 2] = (b + div255(u32::from(canvas.data[to + 2]) * inv)) as u8;
+            canvas.data[to + 3] = (a + div255(u32::from(canvas.data[to + 3]) * inv)) as u8;
+        }
+    }
+}
+
 /// `value / 255`, rounded down, without a division.
 ///
 /// The divisor is always the alpha of a pixel, so a `/ 255` here compiles to a
@@ -1313,6 +2524,94 @@ fn resolve_theme_dir(name: &str) -> Option<PathBuf> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod manifest_tests {
+    use super::*;
+
+    /// The shipped theme's own `theme.toml`, read straight from the tree.
+    fn shipped_manifest() -> ThemeManifest {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../themes/maverick/theme.toml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("cannot read {}: {err}", path.display()));
+        toml::from_str(&text)
+            .unwrap_or_else(|err| panic!("the shipped theme.toml does not parse: {err}"))
+    }
+
+    #[test]
+    fn the_shipped_theme_spells_out_the_built_in_values() {
+        // "The existing theme must be the default": writing every value out in
+        // theme.toml has to produce exactly the built-in result, or the file and
+        // the code have drifted apart.
+        let manifest = shipped_manifest();
+        let mut metrics = Metrics::default();
+        metrics.apply(&manifest.metrics);
+        assert_eq!(metrics, Metrics::default());
+
+        let mut animations = Animations::default();
+        animations.apply(&manifest.animation);
+        assert_eq!(animations, Animations::default());
+    }
+
+    #[test]
+    fn a_misspelt_metric_in_a_theme_is_an_error() {
+        assert!(toml::from_str::<ThemeManifest>("[metrics.bar]\npad = 4.0\n").is_err());
+        assert!(toml::from_str::<ThemeManifest>("[animation.flash]\nlength = 4\n").is_err());
+        assert!(
+            toml::from_str::<ThemeManifest>("[paint]\nhover = { asset = \"a\", colour = \"b\" }\n")
+                .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod paint_tests {
+    use super::*;
+
+    fn rgba(text: &str) -> Rgba {
+        Rgba::parse(text).expect("a colour")
+    }
+
+    #[test]
+    fn a_paint_is_a_colour_a_gradient_or_an_asset() {
+        let colour = PaintSpec::Colour("#112233".into());
+        assert_eq!(
+            Paint::resolve(Some(&colour), rgba("#000000")).expect("resolves"),
+            Paint::Colour(rgba("#112233"))
+        );
+
+        let spec: PaintSpec = toml::from_str("from = \"#ff0000\"\nto = \"#0000ff\"\nangle = 45.0")
+            .expect("a gradient spec");
+        assert_eq!(
+            Paint::resolve(Some(&spec), rgba("#000000")).expect("resolves"),
+            Paint::Gradient {
+                from: rgba("#ff0000"),
+                to: rgba("#0000ff"),
+                angle: 45.0
+            }
+        );
+
+        let spec: PaintSpec = toml::from_str("asset = \"hover\"").expect("an asset spec");
+        assert_eq!(
+            Paint::resolve(Some(&spec), rgba("#000000")).expect("resolves"),
+            Paint::Asset("hover".into())
+        );
+    }
+
+    #[test]
+    fn a_paint_without_a_surface_falls_back_to_the_palette() {
+        assert_eq!(
+            Paint::resolve(None, rgba("#abcdef")).expect("resolves"),
+            Paint::Colour(rgba("#abcdef"))
+        );
+    }
+
+    #[test]
+    fn an_empty_paint_table_is_an_error() {
+        let spec: PaintSpec = toml::from_str("angle = 45.0").expect("parses");
+        assert!(Paint::resolve(Some(&spec), rgba("#000000")).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -1491,5 +2790,50 @@ mod tests {
         let after = Raster::new(6, 2);
         assert_eq!(raster_damage(&before, &after), vec![(0, 0, 6, 2)]);
         assert!(raster_damage(&after, &Raster::new(0, 0)).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod asset_tests {
+    use super::*;
+
+    fn shipped_theme() -> Theme {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../themes/maverick");
+        let config = ThemeConfig {
+            name: dir.display().to_string(),
+            ..ThemeConfig::default()
+        };
+        Theme::load(&config, 12, true).expect("the shipped theme loads")
+    }
+
+    #[test]
+    fn a_shipped_asset_rasterises_with_pixels() {
+        let theme = shipped_theme();
+        let raster = theme.asset("bar", 200, 32).expect("bar.svg rasterises");
+        assert_eq!((raster.width, raster.height), (200, 32));
+        assert!(
+            raster.data.iter().any(|byte| *byte != 0),
+            "bar.svg rendered an empty raster"
+        );
+    }
+
+    #[test]
+    fn painting_a_rectangle_leaves_pixels() {
+        let theme = shipped_theme();
+        let mut canvas = Raster::new(200, 32);
+        theme.paint_rect(
+            &mut canvas,
+            0.0,
+            0.0,
+            200.0,
+            32.0,
+            &theme.paints.bar,
+            theme.bar_background,
+            1.0,
+        );
+        assert!(
+            canvas.data.iter().any(|byte| *byte != 0),
+            "the bar paint drew nothing"
+        );
     }
 }

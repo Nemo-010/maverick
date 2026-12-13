@@ -1,6 +1,9 @@
 name = "Maverick"
 author = "fiftydinar"
 
+# The palette. Every surface in the desktop derives from these: secondary text
+# is a dimmed `bar_foreground`, a hover pill is `bar_foreground` at low alpha,
+# and the rim around a focused window is `accent`.
 [colors]
 bar_background = "#101418"
 bar_foreground = "#d8dee9"
@@ -9,3 +12,231 @@ menu_foreground = "#d8dee9"
 accent = "#4c9aff"
 border = "#0a0d10"
 background_opacity = 0.9
+
+# Every other colour is derived from those, and this theme uses the derived
+# values. They are listed so a theme author can see what exists and change any
+# of them; delete a line to go back to the derived value.
+#
+# bar_foreground_dim      = "#d8dee9b0"   # a layout name, a calendar arrow
+# bar_foreground_muted    = "#d8dee990"   # an inactive workspace number
+# bar_foreground_disabled = "#d8dee970"   # a device that is present but unusable
+# bar_foreground_off      = "#d8dee960"   # something the user switched off
+# menu_foreground_faint   = "#d8dee980"   # search-field placeholder
+# menu_foreground_dim     = "#d8dee9b0"   # a section label
+# menu_foreground_muted   = "#d8dee990"   # a submenu arrow, a result count
+# menu_foreground_quiet   = "#d8dee955"   # days of the neighbouring month
+# title_foreground_unfocused = "#d8dee9a0"
+# hover_background        = "#d8dee928"
+# indicator               = "#4c9aff"
+# indicator_inactive      = "#4c9affb0"
+# selection               = "#4c9aff"
+# outline_top             = "#d8dee948"   # rim of an unfocused surface
+# outline_bottom          = "#d8dee928"
+# outline_top_focused     = "#4c9aff70"   # rim of a focused window
+# outline_bottom_focused  = "#4c9aff38"
+# divider                 = "#d8dee920"   # hairline between a list and its chrome
+# panel_background        = "#101418f0"   # behind the launcher's letter column
+# scrollbar_track         = "#d8dee928"
+# scrollbar_thumb         = "#4c9affb0"
+# placeholder_background  = "#4c9affc0"   # tile behind an app with no icon
+# placeholder_foreground  = "#ffffffff"
+# title_tint_top          = "#4c9aff18"   # accent wash on a focused title strip
+# title_tint_bottom       = "#4c9aff04"
+# pin_accent              = "#4c9affff"   # always-on-top indicator
+# ring                    = "#4c9affdc"   # window pulse ring
+# ring_edge               = "#4c9affe6"   # the same ring on the frame bands
+# calendar_today          = "#4c9aff60"
+
+# Sizes and proportions, in logical pixels; they are multiplied by the output's
+# scale exactly like the `[bar]` and `[decorations]` sizes in the user config.
+# The values below are the built-in ones, which is why this theme is the
+# default look. A user's `[theme.metrics]` overrides individual keys.
+[metrics]
+text_baseline = 0.36
+
+[metrics.bar]
+padding = 9.0
+icon_label_gap = 4.0
+small_font_size = 10.5
+glyph = 18.0
+item_gap = 8.0
+hover_padding = 4.0
+workspace_pill = 21.0
+start_scale = 1.4
+indicator_focused = 0.22
+indicator_inactive = 0.15
+outline_width = 1.0
+dim_opacity = 0.4
+off_opacity = 0.45
+muted_opacity = 0.5
+pinned_opacity = 0.7
+
+[metrics.launcher]
+width = 460.0
+rows = 10
+row_height = 25.0
+header_height = 18.0
+alphabet_width = 22.0
+alphabet_min_width = 12.0
+alphabet_font_size = 9.0
+alphabet_min_font_size = 8.0
+alphabet_step = 0.9
+alphabet_inset = 4.0
+font_size = 10.0
+section_font_scale = 0.9
+count_font_scale = 0.85
+count_inset = 10.0
+icon_size = 18.0
+icon_gap = 6.0
+caret_width = 2.0
+caret_height_scale = 1.1
+caret_gap = 2.0
+scrollbar_width = 6.0
+scrollbar_min = 3.0
+scrollbar_gap = 4.0
+scrollbar_min_thumb = 16.0
+scroll_hit_width = 20.0
+scroll_hit_min = 12.0
+extra_rows = 1.5
+
+[metrics.calendar]
+cell_width = 36.0
+padding = 10.0
+header_height = 34.0
+weekday_height = 24.0
+row_height = 28.0
+bottom_padding = 14.0
+button_width = 26.0
+day_font_size = 10.0
+label_font_size = 9.0
+weeks = 6
+today_inset_x = 3.0
+today_inset_y = 2.0
+
+[metrics.popup]
+row_height = 27.0
+separator_height = 8.0
+padding = 14.0
+font_size = 12.0
+arrow_width = 16.0
+min_width = 130.0
+selection_radius = 0.3
+selection_inset = 1.0
+selection_height_inset = 2.0
+mnemonic_gap = 2.0
+mnemonic_width = 1.0
+
+[metrics.dock]
+item_gap = 8.0
+hover_padding = 4.0
+padding = 12.0
+indicator_size = 0.22
+indicator_min = 5.0
+badge_font_size = 8.0
+badge_min_font_size = 7.0
+badge_padding = 1.0
+badge_outline = 0.5
+plus_divisor = 3.0
+overflow = 4
+
+[metrics.frame]
+fallback_radius = 9.0
+fallback_min_radius = 4.0
+title_font_scale = 1.15
+title_min_font_size = 8.0
+title_inset = 8.0
+title_inset_side_max = 2.0
+pin_underline = 2.0
+glyph_inset = 0.3
+glyph_stroke = 0.09
+button_hover_inset = 1.0
+outline_width = 1.0
+pulse_thickness = 2.0
+pulse_inset_margin = 1.0
+pulse_fade_exponent = 1.2
+pulse_width_from = 1.0
+pulse_width_to = 3.0
+edge_pulse_width_from = 1.0
+edge_pulse_width_to = 2.0
+unfocused_button_opacity = 0.55
+pin_off_opacity = 0.55
+corner_arc_margin = 2.0
+
+[metrics.placeholder]
+font_scale = 0.5
+
+[metrics.thumbnail]
+width = 150.0
+height = 90.0
+min_width = 24.0
+min_height = 18.0
+label_height = 18.0
+min_label_height = 10.0
+padding = 8.0
+min_padding = 4.0
+font_size = 9.0
+
+# Animation timings, in milliseconds. `flash` is the press pulse on the bar, the
+# dock, a menu row and a title button; the four rings are a window appearing,
+# closing, being maximised and gaining focus.
+[animation]
+
+[animation.flash]
+duration = 360
+fade_exponent = 1.4
+radius_from = 4.0
+radius_to = 25.0
+ring_ratio = 0.72
+ring_width = 2.0
+disc_alpha = 150
+ring_alpha = 220
+
+[animation.open]
+duration = 180
+thickness = 3.0
+inset = 0.0
+fade_exponent = 1.2
+width_from = 1.0
+width_to = 3.0
+
+[animation.close]
+duration = 190
+thickness = 2.0
+inset = 6.0
+fade_exponent = 1.2
+width_from = 1.0
+width_to = 3.0
+
+[animation.maximize]
+duration = 260
+thickness = 2.0
+inset = 5.0
+fade_exponent = 1.2
+width_from = 1.0
+width_to = 3.0
+
+[animation.focus]
+duration = 140
+thickness = 0.0
+inset = 0.0
+fade_exponent = 1.2
+width_from = 1.0
+width_to = 3.0
+
+# Painted surfaces. Each accepts a colour, a gradient or an SVG asset:
+#
+#   colour   hover = "#d8dee928"
+#   gradient hover = { from = "#4c9aff", to = "#2a6fd0", angle = 90.0 }
+#   asset    hover = { asset = "hover" }
+#
+# An asset is a file in this directory, without the extension, rasterised to the
+# element's own box — so the same SVG works for a 20 px pill and a 4K bar. This
+# theme ships artwork for the surfaces that have an SVG beside this file, and
+# those are its defaults; everything else falls back to its colour.
+[paint]
+# bar = { asset = "bar" }
+# menu = { asset = "menu" }
+# title = { asset = "title" }
+# hover = { asset = "hover" }
+# start = { asset = "start" }
+# indicator = { asset = "indicator" }

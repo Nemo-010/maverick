@@ -31,26 +31,8 @@ use crate::theme::{Raster, Theme};
 use crate::wm::{BarContext, Wm};
 use crate::x11::X11;
 
-/// Horizontal padding a text module keeps on each side, in logical pixels.
-const PADDING: f64 = 9.0;
-/// Glyph box for status icons, in logical pixels.
-const GLYPH: f64 = 18.0;
-/// Empty space the hover pill adds on each side of an item, in logical pixels.
-const HOVER_PADDING: f64 = 4.0;
-/// Between workspace pills and tray icons. Equal to two hover paddings, so a
-/// hovered item's pill ends exactly where the next item starts instead of
-/// covering it.
-const ITEM_GAP: f64 = HOVER_PADDING * 2.0;
-/// Workspace pill width before the gap, in logical pixels.
-const WORKSPACE_PILL: f64 = 21.0;
-/// How many launcher rows are shown at once.
-const MENU_ROWS: usize = 10;
-const MENU_HEADER_HEIGHT: f64 = 18.0;
-const MENU_ALPHABET_WIDTH: f64 = 22.0;
 /// `strftime` format used by the clock when the config does not name one.
 const DEFAULT_CLOCK_FORMAT: &str = "%a %d %b %H:%M";
-/// Duration of the small press pulse shown on bar modules.
-const CLICK_FLASH_DURATION: Duration = Duration::from_millis(360);
 
 pub trait Module {
     fn name(&self) -> &'static str;
@@ -115,6 +97,9 @@ pub struct ModuleCtx<'a> {
     pub theme: &'a Theme,
     pub bar: &'a BarContext,
     pub scale: f64,
+    /// The bar's text size, from `[bar] font_size`. The larger bar labels use
+    /// it; the smaller ones use the theme's `metrics.bar.small_font_size`.
+    pub font_size: f32,
     /// Bar thickness in device pixels: the window height on a horizontal bar,
     /// the window width on a vertical one.
     pub height: i32,
@@ -141,6 +126,12 @@ pub struct Bar {
     /// Which output this bar belongs to. Everything it draws is scaled by that
     /// output's own factor, so a bar on a 1x monitor is not drawn at 2x.
     output_index: usize,
+    /// Sizes and animations, copied from the theme. A bar keeps its own copy
+    /// so hit testing and pointer handling do not need the theme threaded
+    /// through them; `tick` refreshes it, so a hot-reloaded theme takes effect
+    /// on the next pass.
+    metrics: crate::theme::Metrics,
+    animations: crate::theme::Animations,
     /// Which edge of the output the bar is attached to.
     position: DockPosition,
     /// Thickness of the bar, in device pixels: its height on a horizontal
@@ -305,6 +296,8 @@ impl Bar {
 
         let mut bar = Self {
             window,
+            metrics: wm.theme.metrics,
+            animations: wm.theme.animations,
             output_index,
             position: wm.config.bar.position,
             height_px,
@@ -488,9 +481,11 @@ impl Bar {
 
     /// The WM uses a short poll interval while this pulse is animating.
     pub fn animation_active(&self) -> bool {
+        let a = self.animations;
+
         self.click_flash
             .as_ref()
-            .is_some_and(|flash| flash.started.elapsed() < CLICK_FLASH_DURATION)
+            .is_some_and(|flash| flash.started.elapsed() < a.flash_duration())
             || self
                 .menu
                 .as_ref()
@@ -572,6 +567,8 @@ impl Bar {
     /// Open or close the launcher. The desktop index is built here, on request,
     /// never in the background.
     pub fn toggle_launcher(&mut self, x11: &X11, config: &crate::config::Config) {
+        let m = self.metrics;
+
         // The launcher, the application menu and the calendar are popups over
         // the same bar; only one may be open.
         self.close_appmenu(x11);
@@ -583,10 +580,11 @@ impl Bar {
             return;
         }
 
-        let width = ((460.0 + MENU_ALPHABET_WIDTH) * self.scale)
+        let width = ((460.0 + m.launcher.alphabet_width) * self.scale)
             .round()
             .max(1.0) as u16;
-        let height = (((MENU_ROWS as f64 + 1.5) * 25.0 + MENU_HEADER_HEIGHT) * self.scale)
+        let height = (((m.launcher.rows as f64 + 1.5) * 25.0 + m.launcher.header_height)
+            * self.scale)
             .round()
             .max(1.0) as u16;
         let (x, y, bar_width, bar_height) = self.geometry;
@@ -607,6 +605,8 @@ impl Bar {
             self.scale,
             popup_radius(config, self.scale),
             self.launcher_icons,
+            self.metrics,
+            self.animations,
         ) {
             Ok(menu) => self.menu = Some(menu),
             Err(err) => tracing::warn!(%err, "cannot open the launcher"),
@@ -625,6 +625,8 @@ impl Bar {
             anchor,
             self.scale,
             popup_radius(&wm.config, self.scale),
+            self.metrics,
+            self.animations,
         ) {
             Ok(calendar) => {
                 self.calendar = Some(calendar);
@@ -712,7 +714,8 @@ impl Bar {
             && matches!(self.popup_source, Some(PopupSource::AppMenu(_)))
         {
             let mut cursor = 0i32;
-            for (entry_index, width) in appmenu_buttons(&self.appmenu.entries, self.scale, &wm.text)
+            for (entry_index, width) in
+                appmenu_buttons(&self.appmenu.entries, self.scale, &wm.text, self.metrics)
             {
                 if offset >= cursor && offset < cursor + width {
                     if self.popup_source != Some(PopupSource::AppMenu(entry_index)) {
@@ -1406,6 +1409,10 @@ impl Bar {
     }
 
     pub fn tick(&mut self, wm: &mut Wm, frame_due: bool) -> Result<()> {
+        let a = self.animations;
+
+        self.metrics = wm.theme.metrics;
+        self.animations = wm.theme.animations;
         let now = SystemTime::now();
         let mut dirty = false;
 
@@ -1468,7 +1475,7 @@ impl Bar {
         let mut close_launcher = false;
         if let Some(menu) = self.menu.as_mut() {
             if let Some((_, _, started)) = menu.flash {
-                if started.elapsed() < CLICK_FLASH_DURATION {
+                if started.elapsed() < a.flash_duration() {
                     if frame_due {
                         menu.dirty = true;
                         dirty = true;
@@ -1508,7 +1515,7 @@ impl Bar {
 
         if let Some(calendar) = self.calendar.as_mut() {
             if let Some((_, _, started)) = calendar.flash {
-                if started.elapsed() < CLICK_FLASH_DURATION {
+                if started.elapsed() < a.flash_duration() {
                     if frame_due {
                         calendar.dirty = true;
                         dirty = true;
@@ -1668,7 +1675,7 @@ impl Bar {
         );
 
         if self.modules[index].name() == "dock" && button == crate::tray::TrayClick::ContextMenu {
-            let (icon, gap, padding) = DockBarModule::metrics(self.scale);
+            let (icon, gap, padding) = DockBarModule::metrics(self.scale, self.metrics);
             let relative = offset - padding;
             if let Some(item_index) = item_index(relative, icon, gap)
                 && let Some(item) = context.dock_items.get(item_index)
@@ -1712,6 +1719,7 @@ impl Bar {
                 theme: &wm.theme,
                 bar: &context,
                 scale: self.scale,
+                font_size: wm.config.bar.font_size,
                 height: i32::from(if self.vertical() {
                     self.geometry.2
                 } else {
@@ -1803,6 +1811,8 @@ impl Bar {
     /// tray and workspace modules get one cell each; text/icon modules get the
     /// whole module, which already includes their padding.
     fn hover_rect(&self, index: usize, offset: i32, width: u16) -> Option<(i32, i32, u16, u16)> {
+        let m = self.metrics;
+
         let module = self.modules.get(index)?;
         let name = module.name();
         if name == "spacer" || width == 0 {
@@ -1812,7 +1822,7 @@ impl Bar {
         let left = self.positions.get(index).copied().unwrap_or(0);
         let (start, length, content_end) = match name {
             "dock" => {
-                let (icon, gap, padding) = DockBarModule::metrics(self.scale);
+                let (icon, gap, padding) = DockBarModule::metrics(self.scale, self.metrics);
                 let relative = offset - padding;
                 let step = (icon + gap).max(1);
                 let item = item_index(relative, icon, gap)?;
@@ -1823,16 +1833,16 @@ impl Bar {
                 )
             }
             "tray" => {
-                let cell = (GLYPH * self.scale).round().max(1.0) as i32;
-                let gap = (ITEM_GAP * self.scale).round() as i32;
+                let cell = (m.bar.glyph * self.scale).round().max(1.0) as i32;
+                let gap = (m.bar.item_gap * self.scale).round() as i32;
                 let step = cell + gap;
                 let relative = offset.max(0);
                 let item = item_index(relative, cell, gap)?;
                 (left + item as i32 * step, cell, left + i32::from(width))
             }
             "workspaces" => {
-                let pill = (WORKSPACE_PILL * self.scale).round().max(1.0) as i32;
-                let gap = (ITEM_GAP * self.scale).round() as i32;
+                let pill = (m.bar.workspace_pill * self.scale).round().max(1.0) as i32;
+                let gap = (m.bar.item_gap * self.scale).round() as i32;
                 let step = pill + gap;
                 let relative = offset.max(0);
                 let item = item_index(relative, pill, gap)?;
@@ -1847,7 +1857,7 @@ impl Bar {
 
         // A little breathing room on each side makes the pill read as a
         // button rather than a tight bounding box around a glyph.
-        let pad = (HOVER_PADDING * self.scale).round() as i32;
+        let pad = (m.bar.hover_padding * self.scale).round() as i32;
         let axis_length = i32::from(if self.vertical() {
             self.geometry.3
         } else {
@@ -1858,7 +1868,7 @@ impl Bar {
         let end = (raw_end + pad).min(axis_length);
         let length = (end - start).max(1);
 
-        let margin = (4.0 * self.scale).round() as i32;
+        let margin = (m.bar.hover_padding * self.scale).round() as i32;
         let thickness = if self.vertical() {
             i32::from(self.geometry.2)
         } else {
@@ -1884,8 +1894,10 @@ impl Bar {
     }
 
     fn rasterise_glyphs(&self, wm: &mut Wm) -> HashMap<String, Raster> {
+        let m = self.metrics;
+
         let mut glyphs = HashMap::new();
-        let size = (GLYPH * self.scale).round() as u16;
+        let size = (m.bar.glyph * self.scale).round() as u16;
         if size == 0 {
             return glyphs;
         }
@@ -1896,7 +1908,7 @@ impl Bar {
             }
         }
 
-        let logo = (GLYPH * 1.4 * self.scale).round() as u16;
+        let logo = (m.bar.glyph * m.bar.start_scale * self.scale).round() as u16;
         if logo > 0
             && let Some(image) = wm.theme.image("start", logo, logo)
         {
@@ -1922,20 +1934,23 @@ impl Bar {
         if wm.config.dock_integrated() {
             let x11 = &wm.x11;
             let text = &wm.text;
-            let accent = wm.theme.accent;
+            let theme = &wm.theme;
             if let Some(dock) = wm
                 .docks
                 .iter_mut()
                 .find(|dock| dock.output_index() == self.output_index)
             {
-                for (name, raster) in dock.bar_glyphs(x11, text, accent, size) {
+                for (name, raster) in dock.bar_glyphs(x11, theme, text, size) {
                     glyphs.insert(name, raster);
                 }
             }
 
             // Optional SVG shapes for the running/focused squircle. The
             // fallback is still the code-drawn rounded dot.
-            for (asset, weight) in [("indicator", 0.22), ("indicator-inactive", 0.15)] {
+            for (asset, weight) in [
+                ("indicator", m.bar.indicator_focused as f32),
+                ("indicator-inactive", m.bar.indicator_inactive as f32),
+            ] {
                 if !wm.theme.has_asset(asset) {
                     continue;
                 }
@@ -2043,6 +2058,8 @@ impl Bar {
     }
 
     fn place_xembed(&self, wm: &Wm) {
+        let m = self.metrics;
+
         let Some(index) = self
             .modules
             .iter()
@@ -2058,8 +2075,8 @@ impl Bar {
             return;
         }
 
-        let cell = (GLYPH * self.scale).round().max(1.0) as i32;
-        let gap = (ITEM_GAP * self.scale).round() as i32;
+        let cell = (m.bar.glyph * self.scale).round().max(1.0) as i32;
+        let gap = (m.bar.item_gap * self.scale).round() as i32;
         let span = (count as i32 * cell + (count.saturating_sub(1)) as i32 * gap).max(1);
         let left = self.positions.get(index).copied().unwrap_or(0);
         let (x, y, width, height) = self.geometry;
@@ -2095,6 +2112,9 @@ impl Bar {
     }
 
     fn paint_bar(&mut self, wm: &mut Wm) -> Result<()> {
+        let m = self.metrics;
+        let a = self.animations;
+
         let (width, height) = (self.geometry.2, self.geometry.3);
         let vertical = self.vertical();
         let axis_length = i32::from(if vertical { height } else { width });
@@ -2110,27 +2130,53 @@ impl Bar {
             }
             _ => Raster::new(width, height),
         };
+        // The bar's own background: the theme's artwork if it ships one, else
+        // its palette colour or gradient. Same for the hover pill below.
         let background_opacity = wm.theme.background_opacity;
-        if let Some(background) = wm.theme.image_ref("bar", width, height) {
-            blit(&mut canvas, background, 0, 0, background_opacity);
+        let bar_paint = wm.theme.paints.bar.clone();
+        let bar_fallback = wm.theme.bar_background;
+        if width > 0 && height > 0 {
+            wm.theme.paint_rect(
+                &mut canvas,
+                0.0,
+                0.0,
+                f32::from(width),
+                f32::from(height),
+                &bar_paint,
+                bar_fallback,
+                background_opacity,
+            );
         }
 
         if let Some((x, y, width, height)) = self.hover {
-            let hover_asset = wm.theme.has_asset("hover");
-            if hover_asset {
-                if let Some(image) = wm.theme.image_ref("hover", width, height) {
-                    blit(&mut canvas, image, x, y, 1.0);
-                }
-            } else {
-                fill_rounded_rect(
+            let hover_paint = wm.theme.paints.hover.clone();
+            let hover_fallback = wm.theme.hover_background;
+            let pitch = height.min(width) as f32 / 2.0;
+            match crate::theme::rounded_rect(
+                x as f32,
+                y as f32,
+                f32::from(width),
+                f32::from(height),
+                pitch,
+            ) {
+                Some(path) => wm.theme.paint_path(
                     &mut canvas,
-                    x,
-                    y,
-                    width,
-                    height,
-                    height.min(width) as f32 / 2.0,
-                    wm.theme.hover_background,
-                );
+                    (x as f32, y as f32, f32::from(width), f32::from(height)),
+                    &path,
+                    &hover_paint,
+                    hover_fallback,
+                    1.0,
+                ),
+                None => wm.theme.paint_rect(
+                    &mut canvas,
+                    x as f32,
+                    y as f32,
+                    f32::from(width),
+                    f32::from(height),
+                    &hover_paint,
+                    hover_fallback,
+                    1.0,
+                ),
             }
         }
 
@@ -2143,6 +2189,7 @@ impl Bar {
             theme: &wm.theme,
             bar: &context,
             scale: self.scale,
+            font_size: wm.config.bar.font_size,
             height: i32::from(if vertical { width } else { height }),
             vertical,
             clock,
@@ -2164,7 +2211,7 @@ impl Bar {
             .map(|module| module.name() == "spacer")
             .collect();
 
-        let module_gap = (ITEM_GAP * self.scale).round() as i32;
+        let module_gap = (m.bar.item_gap * self.scale).round() as i32;
         self.positions = layout_modules(&mut self.widths, &spacers, axis_length, module_gap);
         self.place_xembed(wm);
 
@@ -2174,15 +2221,15 @@ impl Bar {
         }
 
         if let Some(flash) = self.click_flash.as_ref() {
-            let progress =
-                flash.started.elapsed().as_secs_f32() / CLICK_FLASH_DURATION.as_secs_f32();
+            let progress = flash.started.elapsed().as_secs_f32() / a.flash_duration().as_secs_f32();
             if progress < 1.0 {
-                draw_click_flash(
+                crate::theme::draw_click_flash(
                     &mut canvas,
                     flash.point,
                     self.scale,
                     progress,
                     wm.theme.accent,
+                    &wm.theme.animations.flash,
                 );
             }
         }
@@ -2195,8 +2242,8 @@ impl Bar {
             f32::from(height),
             [0.0; 4],
             self.scale as f32,
-            wm.theme.outline_top(),
-            wm.theme.outline_bottom(),
+            wm.theme.outline_top,
+            wm.theme.outline_bottom,
             crate::theme::OmitEdge::None,
         );
 
@@ -2292,67 +2339,6 @@ impl Bar {
         wm.x11.flush();
         Ok(())
     }
-}
-
-/// A brief expanding accent pulse at a bar click location.
-pub(crate) fn draw_click_flash(
-    canvas: &mut Raster,
-    point: (i32, i32),
-    scale: f64,
-    progress: f32,
-    accent: crate::theme::Rgba,
-) {
-    let progress = progress.clamp(0.0, 1.0);
-    let fade = (1.0 - progress).powf(1.4);
-    let alpha = (150.0 * fade) as u8;
-    let radius = ((4.0 + 21.0 * progress) * scale as f32).max(1.0);
-    let Some(mut pixmap) = canvas.pixmap() else {
-        return;
-    };
-    let Some(path) = tiny_skia::PathBuilder::from_circle(point.0 as f32, point.1 as f32, radius)
-    else {
-        return;
-    };
-
-    let mut paint = tiny_skia::Paint::default();
-    paint.set_color(tiny_skia::Color::from_rgba8(
-        accent.r, accent.g, accent.b, alpha,
-    ));
-    paint.anti_alias = true;
-    pixmap.fill_path(
-        &path,
-        &paint,
-        tiny_skia::FillRule::Winding,
-        tiny_skia::Transform::identity(),
-        None,
-    );
-
-    // A brighter ring makes the pulse readable without a compositor.
-    let Some(ring) = tiny_skia::PathBuilder::from_circle(
-        point.0 as f32,
-        point.1 as f32,
-        (radius * 0.72).max(1.0),
-    ) else {
-        return;
-    };
-    let mut stroke = tiny_skia::Paint::default();
-    stroke.set_color(tiny_skia::Color::from_rgba8(
-        accent.r,
-        accent.g,
-        accent.b,
-        (220.0 * fade) as u8,
-    ));
-    stroke.anti_alias = true;
-    pixmap.stroke_path(
-        &ring,
-        &stroke,
-        &tiny_skia::Stroke {
-            width: (2.0 * scale as f32).max(1.0),
-            ..Default::default()
-        },
-        tiny_skia::Transform::identity(),
-        None,
-    );
 }
 
 /// Scale of one output, or of the desktop when the table is empty.
@@ -2677,13 +2663,17 @@ impl Module for StartModule {
     }
 
     fn measure(&self, ctx: &ModuleCtx<'_>) -> u16 {
-        let glyph = (GLYPH * 1.4 * ctx.scale).round() as u16;
-        glyph + (PADDING * ctx.scale) as u16 * 2
+        let m = ctx.theme.metrics;
+
+        let glyph = (m.bar.glyph * m.bar.start_scale * ctx.scale).round() as u16;
+        glyph + (m.bar.padding * ctx.scale) as u16 * 2
     }
 
     fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, width: u16) {
-        let size = (GLYPH * 1.4 * ctx.scale).round() as u16;
-        let padding = (PADDING * ctx.scale) as i32;
+        let m = ctx.theme.metrics;
+
+        let size = (m.bar.glyph * m.bar.start_scale * ctx.scale).round() as u16;
+        let padding = (m.bar.padding * ctx.scale) as i32;
 
         // Centre the glyph inside the module rather than pinning it left. On a
         // vertical bar the module's axis is y, so the same rule is transposed.
@@ -2749,9 +2739,10 @@ fn appmenu_buttons(
     entries: &[crate::appmenu::MenuEntry],
     scale: f64,
     text: &TextEngine,
+    m: crate::theme::Metrics,
 ) -> Vec<(usize, i32)> {
-    let px = 10.0 * scale as f32;
-    let padding = (PADDING * scale).round() as i32;
+    let px = m.launcher.font_size as f32 * scale as f32;
+    let padding = (m.bar.padding * scale).round() as i32;
 
     entries
         .iter()
@@ -2772,7 +2763,7 @@ impl Module for AppMenuModule {
     }
 
     fn measure(&self, ctx: &ModuleCtx<'_>) -> u16 {
-        let width: i32 = appmenu_buttons(ctx.appmenu, ctx.scale, ctx.text)
+        let width: i32 = appmenu_buttons(ctx.appmenu, ctx.scale, ctx.text, ctx.theme.metrics)
             .iter()
             .map(|(_, width)| *width)
             .sum();
@@ -2780,12 +2771,14 @@ impl Module for AppMenuModule {
     }
 
     fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, _width: u16) {
-        let px = 11.5 * ctx.scale as f32;
-        let baseline = ctx.height as f32 / 2.0 + px * 0.36;
-        let padding = (PADDING * ctx.scale).round() as i32;
+        let m = ctx.theme.metrics;
+
+        let px = ctx.font_size * ctx.scale as f32;
+        let baseline = ctx.height as f32 / 2.0 + px * m.text_baseline as f32;
+        let padding = (m.bar.padding * ctx.scale).round() as i32;
         let mut cursor = x;
 
-        for (index, width) in appmenu_buttons(ctx.appmenu, ctx.scale, ctx.text) {
+        for (index, width) in appmenu_buttons(ctx.appmenu, ctx.scale, ctx.text, ctx.theme.metrics) {
             let Some(entry) = ctx.appmenu.get(index) else {
                 continue;
             };
@@ -2819,6 +2812,7 @@ impl Module for AppMenuModule {
                     px,
                     ctx.theme.bar_foreground,
                     ctx.scale,
+                    ctx.theme.metrics.popup,
                 );
             }
 
@@ -2829,7 +2823,7 @@ impl Module for AppMenuModule {
     fn click(&mut self, offset: i32, _width: u16, ctx: &ModuleCtx<'_>) -> Option<ClickAction> {
         let mut cursor = 0i32;
 
-        for (index, width) in appmenu_buttons(ctx.appmenu, ctx.scale, ctx.text) {
+        for (index, width) in appmenu_buttons(ctx.appmenu, ctx.scale, ctx.text, ctx.theme.metrics) {
             if offset >= cursor && offset < cursor + width {
                 return Some(ClickAction::OpenAppMenu {
                     entry: index,
@@ -2851,14 +2845,18 @@ impl Module for LauncherModule {
     }
 
     fn measure(&self, ctx: &ModuleCtx<'_>) -> u16 {
-        let px = 11.5 * ctx.scale as f32;
-        ctx.text.measure("Applications", px).0 as u16 + (PADDING * ctx.scale) as u16 * 2
+        let m = ctx.theme.metrics;
+
+        let px = ctx.font_size * ctx.scale as f32;
+        ctx.text.measure("Applications", px).0 as u16 + (m.bar.padding * ctx.scale) as u16 * 2
     }
 
     fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, _width: u16) {
-        let px = 11.5 * ctx.scale as f32;
-        let baseline = ctx.height as f32 / 2.0 + px * 0.36;
-        let padding = (PADDING * ctx.scale) as i32;
+        let m = ctx.theme.metrics;
+
+        let px = ctx.font_size * ctx.scale as f32;
+        let baseline = ctx.height as f32 / 2.0 + px * m.text_baseline as f32;
+        let padding = (m.bar.padding * ctx.scale) as i32;
 
         if ctx.vertical {
             let (rotated_width, _) = ctx.text.rotated_size("Applications", px);
@@ -2895,34 +2893,38 @@ impl Module for WorkspacesModule {
     }
 
     fn measure(&self, ctx: &ModuleCtx<'_>) -> u16 {
+        let m = ctx.theme.metrics;
+
         if ctx.bar.workspaces == 0 {
             return 0;
         }
-        let pill = (WORKSPACE_PILL * ctx.scale).round().max(1.0) as u16;
-        let gap = (ITEM_GAP * ctx.scale).round() as u16;
+        let pill = (m.bar.workspace_pill * ctx.scale).round().max(1.0) as u16;
+        let gap = (m.bar.item_gap * ctx.scale).round() as u16;
         pill.saturating_mul(ctx.bar.workspaces as u16)
             .saturating_add(gap.saturating_mul(ctx.bar.workspaces.saturating_sub(1) as u16))
     }
 
     fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, _width: u16) {
-        let pill = (WORKSPACE_PILL * ctx.scale).round().max(1.0) as i32;
-        let step = pill + (ITEM_GAP * ctx.scale).round() as i32;
-        let px = 10.5 * ctx.scale as f32;
+        let m = ctx.theme.metrics;
+
+        let pill = (m.bar.workspace_pill * ctx.scale).round().max(1.0) as i32;
+        let step = pill + (m.bar.item_gap * ctx.scale).round() as i32;
+        let px = m.bar.small_font_size as f32 * ctx.scale as f32;
 
         for index in 0..ctx.bar.workspaces {
             let label = (index + 1).to_string();
             let text_width = ctx.text.measure(&label, px).0;
             let centre = x + index as i32 * step + pill / 2;
             let baseline = if ctx.vertical {
-                centre as f32 + px * 0.36
+                centre as f32 + px * m.text_baseline as f32
             } else {
-                ctx.height as f32 / 2.0 + px * 0.36
+                ctx.height as f32 / 2.0 + px * m.text_baseline as f32
             };
 
             let colour = if index == ctx.bar.current_workspace {
                 ctx.theme.selection
             } else {
-                ctx.theme.bar_foreground.with_alpha(0x90)
+                ctx.theme.bar_foreground_muted
             };
 
             let text_x = if ctx.vertical {
@@ -2936,8 +2938,10 @@ impl Module for WorkspacesModule {
     }
 
     fn click(&mut self, offset: i32, _width: u16, ctx: &ModuleCtx<'_>) -> Option<ClickAction> {
-        let pill = (WORKSPACE_PILL * ctx.scale).round().max(1.0) as i32;
-        let gap = (ITEM_GAP * ctx.scale).round() as i32;
+        let m = ctx.theme.metrics;
+
+        let pill = (m.bar.workspace_pill * ctx.scale).round().max(1.0) as i32;
+        let gap = (m.bar.item_gap * ctx.scale).round() as i32;
         let index = item_index(offset.max(0), pill, gap)?;
         (index < ctx.bar.workspaces).then_some(ClickAction::FocusWorkspace(index))
     }
@@ -2951,15 +2955,19 @@ impl Module for LayoutModule {
     }
 
     fn measure(&self, ctx: &ModuleCtx<'_>) -> u16 {
-        let px = 10.5 * ctx.scale as f32;
+        let m = ctx.theme.metrics;
+
+        let px = m.bar.small_font_size as f32 * ctx.scale as f32;
         ctx.text.measure(layout_label(ctx.bar.layout), px).0 as u16
-            + (PADDING * ctx.scale) as u16 * 2
+            + (m.bar.padding * ctx.scale) as u16 * 2
     }
 
     fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, _width: u16) {
-        let px = 10.5 * ctx.scale as f32;
-        let baseline = ctx.height as f32 / 2.0 + px * 0.36;
-        let padding = (PADDING * ctx.scale) as i32;
+        let m = ctx.theme.metrics;
+
+        let px = m.bar.small_font_size as f32 * ctx.scale as f32;
+        let baseline = ctx.height as f32 / 2.0 + px * m.text_baseline as f32;
+        let padding = (m.bar.padding * ctx.scale) as i32;
         let label = layout_label(ctx.bar.layout);
 
         if ctx.vertical {
@@ -2970,7 +2978,7 @@ impl Module for LayoutModule {
                 (i32::from(canvas.width) - i32::from(rotated_width)) / 2,
                 x + padding,
                 px,
-                ctx.theme.bar_foreground.with_alpha(0xb0),
+                ctx.theme.bar_foreground_dim,
             );
         } else {
             ctx.text.draw(
@@ -2979,7 +2987,7 @@ impl Module for LayoutModule {
                 (x + padding) as f32,
                 baseline,
                 px,
-                ctx.theme.bar_foreground.with_alpha(0xb0),
+                ctx.theme.bar_foreground_dim,
             );
         }
     }
@@ -3083,12 +3091,16 @@ impl Module for StatusModule {
     }
 
     fn measure(&self, ctx: &ModuleCtx<'_>) -> u16 {
+        let m = ctx.theme.metrics;
+
         let count = u16::from(self.wifi) + u16::from(self.bluetooth);
-        count.saturating_mul((GLYPH * ctx.scale) as u16)
+        count.saturating_mul((m.bar.glyph * ctx.scale) as u16)
     }
 
     fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, _width: u16) {
-        let size = (GLYPH * ctx.scale).round() as u16;
+        let m = ctx.theme.metrics;
+
+        let size = (m.bar.glyph * ctx.scale).round() as u16;
         let mut cursor = x;
 
         for (present, name) in [
@@ -3100,7 +3112,7 @@ impl Module for StatusModule {
             }
             if let Some(image) = ctx.glyphs.get(name) {
                 let opacity = if name == "status-bluetooth" && !self.bluetooth_on {
-                    0.4
+                    m.bar.dim_opacity as f32
                 } else {
                     1.0
                 };
@@ -3134,7 +3146,9 @@ impl Module for StatusModule {
     }
 
     fn click(&mut self, offset: i32, _width: u16, ctx: &ModuleCtx<'_>) -> Option<ClickAction> {
-        let cell = (GLYPH * ctx.scale).round().max(1.0) as i32;
+        let m = ctx.theme.metrics;
+
+        let cell = (m.bar.glyph * ctx.scale).round().max(1.0) as i32;
         let index = (offset / cell).max(0) as usize;
 
         let mut present = Vec::new();
@@ -3215,19 +3229,23 @@ impl Module for TrayModule {
     }
 
     fn measure(&self, ctx: &ModuleCtx<'_>) -> u16 {
+        let m = ctx.theme.metrics;
+
         let count = self.count + self.xembed_count;
         if count == 0 {
             return 0;
         }
-        let cell = (GLYPH * ctx.scale).round().max(1.0) as u16;
-        let gap = (ITEM_GAP * ctx.scale).round() as u16;
+        let cell = (m.bar.glyph * ctx.scale).round().max(1.0) as u16;
+        let gap = (m.bar.item_gap * ctx.scale).round() as u16;
         cell.saturating_mul(count as u16)
             .saturating_add(gap.saturating_mul(count.saturating_sub(1) as u16))
     }
 
     fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, _width: u16) {
-        let cell = (GLYPH * ctx.scale).round().max(1.0) as i32;
-        let step = cell + (ITEM_GAP * ctx.scale).round() as i32;
+        let m = ctx.theme.metrics;
+
+        let cell = (m.bar.glyph * ctx.scale).round().max(1.0) as i32;
+        let step = cell + (m.bar.item_gap * ctx.scale).round() as i32;
 
         for index in 0..self.count {
             let slot = self.xembed_count + index;
@@ -3256,7 +3274,7 @@ impl Module for TrayModule {
                     .map(|ch| ch.to_string())
                     .unwrap_or_else(|| "?".to_string());
                 let placeholder =
-                    crate::icons::placeholder(cell as u16, ctx.theme.accent, ctx.text, &initial);
+                    crate::icons::placeholder(cell as u16, ctx.theme, ctx.text, &initial);
                 blit(canvas, &placeholder, px, py, 1.0);
             }
         }
@@ -3277,8 +3295,10 @@ impl Module for TrayModule {
     }
 
     fn click(&mut self, offset: i32, _width: u16, ctx: &ModuleCtx<'_>) -> Option<ClickAction> {
-        let cell = (GLYPH * ctx.scale).round().max(1.0) as i32;
-        let gap = (ITEM_GAP * ctx.scale).round() as i32;
+        let m = ctx.theme.metrics;
+
+        let cell = (m.bar.glyph * ctx.scale).round().max(1.0) as i32;
+        let gap = (m.bar.item_gap * ctx.scale).round() as i32;
         let step = cell + gap;
         let relative = offset - self.xembed_count as i32 * step;
         if relative < 0 {
@@ -3360,23 +3380,27 @@ impl Module for EthernetModule {
     }
 
     fn measure(&self, ctx: &ModuleCtx<'_>) -> u16 {
+        let m = ctx.theme.metrics;
+
         if !self.present {
             return 0;
         }
         if ctx.glyphs.contains_key("status-ethernet") {
-            (GLYPH * ctx.scale) as u16
+            (m.bar.glyph * ctx.scale) as u16
         } else {
-            let px = 10.5 * ctx.scale as f32;
-            ctx.text.measure("ETH", px).0 as u16 + (PADDING * ctx.scale) as u16 * 2
+            let px = m.bar.small_font_size as f32 * ctx.scale as f32;
+            ctx.text.measure("ETH", px).0 as u16 + (m.bar.padding * ctx.scale) as u16 * 2
         }
     }
 
     fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, _width: u16) {
+        let m = ctx.theme.metrics;
+
         if !self.present {
             return;
         }
 
-        let size = (GLYPH * ctx.scale).round() as u16;
+        let size = (m.bar.glyph * ctx.scale).round() as u16;
         let opacity = if self.up { 1.0 } else { 0.4 };
         let colour = ctx
             .theme
@@ -3391,23 +3415,23 @@ impl Module for EthernetModule {
             };
             blit(canvas, image, px, py, opacity);
         } else {
-            let px = 10.5 * ctx.scale as f32;
+            let px = m.bar.small_font_size as f32 * ctx.scale as f32;
             if ctx.vertical {
                 let (rotated_width, _) = ctx.text.rotated_size("ETH", px);
                 ctx.text.draw_rotated_cw(
                     canvas,
                     "ETH",
                     (i32::from(canvas.width) - i32::from(rotated_width)) / 2,
-                    x + (PADDING * ctx.scale) as i32,
+                    x + (m.bar.padding * ctx.scale) as i32,
                     px,
                     colour,
                 );
             } else {
-                let baseline = canvas.height as f32 / 2.0 + px * 0.36;
+                let baseline = canvas.height as f32 / 2.0 + px * m.text_baseline as f32;
                 ctx.text.draw(
                     canvas,
                     "ETH",
-                    (x + (PADDING * ctx.scale) as i32) as f32,
+                    (x + (m.bar.padding * ctx.scale) as i32) as f32,
                     baseline,
                     px,
                     colour,
@@ -3487,37 +3511,41 @@ impl Module for SoundModule {
     }
 
     fn measure(&self, ctx: &ModuleCtx<'_>) -> u16 {
+        let m = ctx.theme.metrics;
+
         if !self.available {
             return 0;
         }
 
-        let px = 10.5 * ctx.scale as f32;
+        let px = m.bar.small_font_size as f32 * ctx.scale as f32;
         let text = format!("{}%", self.volume);
         let text_width = ctx.text.measure(&text, px).0;
-        let icon = (GLYPH * ctx.scale) as u16;
+        let icon = (m.bar.glyph * ctx.scale) as u16;
         let has_icon = ctx.glyphs.contains_key("status-volume")
             || ctx.glyphs.contains_key("status-volume-muted");
         if ctx.vertical {
             if has_icon {
                 icon
             } else {
-                text_width as u16 + (PADDING * ctx.scale) as u16 * 2
+                text_width as u16 + (m.bar.padding * ctx.scale) as u16 * 2
             }
         } else if has_icon {
-            icon + (4.0 * ctx.scale) as u16 + text_width as u16
+            icon + (m.bar.icon_label_gap * ctx.scale) as u16 + text_width as u16
         } else {
-            text_width as u16 + (PADDING * ctx.scale) as u16 * 2
+            text_width as u16 + (m.bar.padding * ctx.scale) as u16 * 2
         }
     }
 
     fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, _width: u16) {
+        let m = ctx.theme.metrics;
+
         if !self.available {
             return;
         }
 
-        let px = 10.5 * ctx.scale as f32;
+        let px = m.bar.small_font_size as f32 * ctx.scale as f32;
         let text = format!("{}%", self.volume);
-        let baseline = canvas.height as f32 / 2.0 + px * 0.36;
+        let baseline = canvas.height as f32 / 2.0 + px * m.text_baseline as f32;
         let icon_name = if self.muted {
             "status-volume-muted"
         } else {
@@ -3528,20 +3556,24 @@ impl Module for SoundModule {
             .get(icon_name)
             .or_else(|| ctx.glyphs.get("status-volume"));
         let colour = if self.muted {
-            ctx.theme.bar_foreground.with_alpha(0x70)
+            ctx.theme.bar_foreground_disabled
         } else {
             ctx.theme.bar_foreground
         };
 
         if ctx.vertical {
             if let Some(icon) = icon {
-                let size = (GLYPH * ctx.scale).round() as u16;
+                let size = (m.bar.glyph * ctx.scale).round() as u16;
                 blit(
                     canvas,
                     icon,
                     (i32::from(canvas.width) - i32::from(size)) / 2,
                     x,
-                    if self.muted { 0.5 } else { 1.0 },
+                    if self.muted {
+                        m.bar.muted_opacity as f32
+                    } else {
+                        1.0
+                    },
                 );
             } else {
                 let (rotated_width, _) = ctx.text.rotated_size(&text, px);
@@ -3549,7 +3581,7 @@ impl Module for SoundModule {
                     canvas,
                     &text,
                     (i32::from(canvas.width) - i32::from(rotated_width)) / 2,
-                    x + (PADDING * ctx.scale) as i32,
+                    x + (m.bar.padding * ctx.scale) as i32,
                     px,
                     colour,
                 );
@@ -3557,12 +3589,22 @@ impl Module for SoundModule {
             return;
         }
 
-        let mut text_x = x + (PADDING * ctx.scale) as i32;
+        let mut text_x = x + (m.bar.padding * ctx.scale) as i32;
         if let Some(icon) = icon {
-            let size = (GLYPH * ctx.scale).round() as u16;
+            let size = (m.bar.glyph * ctx.scale).round() as u16;
             let y = (i32::from(canvas.height) - i32::from(size)) / 2;
-            blit(canvas, icon, x, y, if self.muted { 0.5 } else { 1.0 });
-            text_x = x + i32::from(size) + (4.0 * ctx.scale) as i32;
+            blit(
+                canvas,
+                icon,
+                x,
+                y,
+                if self.muted {
+                    m.bar.muted_opacity as f32
+                } else {
+                    1.0
+                },
+            );
+            text_x = x + i32::from(size) + (m.bar.icon_label_gap * ctx.scale) as i32;
         }
 
         ctx.text
@@ -3646,17 +3688,25 @@ impl Module for CaffeineModule {
     }
 
     fn measure(&self, ctx: &ModuleCtx<'_>) -> u16 {
+        let m = ctx.theme.metrics;
+
         if ctx.glyphs.contains_key("status-caffeine") {
-            (GLYPH * ctx.scale) as u16
+            (m.bar.glyph * ctx.scale) as u16
         } else {
-            let px = 10.5 * ctx.scale as f32;
-            ctx.text.measure("C", px).0 as u16 + (PADDING * ctx.scale) as u16 * 2
+            let px = m.bar.small_font_size as f32 * ctx.scale as f32;
+            ctx.text.measure("C", px).0 as u16 + (m.bar.padding * ctx.scale) as u16 * 2
         }
     }
 
     fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, _width: u16) {
-        let size = (GLYPH * ctx.scale).round() as u16;
-        let opacity = if ctx.bar.caffeine { 1.0 } else { 0.45 };
+        let m = ctx.theme.metrics;
+
+        let size = (m.bar.glyph * ctx.scale).round() as u16;
+        let opacity = if ctx.bar.caffeine {
+            1.0
+        } else {
+            m.bar.off_opacity as f32
+        };
         let label = if ctx.bar.caffeine { "C" } else { "c" };
         let colour =
             ctx.theme
@@ -3671,23 +3721,23 @@ impl Module for CaffeineModule {
             };
             blit(canvas, image, px, py, opacity);
         } else {
-            let px = 10.5 * ctx.scale as f32;
+            let px = m.bar.small_font_size as f32 * ctx.scale as f32;
             if ctx.vertical {
                 let (rotated_width, _) = ctx.text.rotated_size(label, px);
                 ctx.text.draw_rotated_cw(
                     canvas,
                     label,
                     (i32::from(canvas.width) - i32::from(rotated_width)) / 2,
-                    x + (PADDING * ctx.scale) as i32,
+                    x + (m.bar.padding * ctx.scale) as i32,
                     px,
                     colour,
                 );
             } else {
-                let baseline = canvas.height as f32 / 2.0 + px * 0.36;
+                let baseline = canvas.height as f32 / 2.0 + px * m.text_baseline as f32;
                 ctx.text.draw(
                     canvas,
                     label,
-                    (x + (PADDING * ctx.scale) as i32) as f32,
+                    (x + (m.bar.padding * ctx.scale) as i32) as f32,
                     baseline,
                     px,
                     colour,
@@ -3703,14 +3753,14 @@ impl Module for CaffeineModule {
 
 struct DockBarModule;
 
-const DOCK_BAR_GAP: f64 = ITEM_GAP;
-
 impl DockBarModule {
-    fn metrics(scale: f64) -> (i32, i32, i32) {
+    /// Icon cell, gap and padding for this module, in device pixels.
+    fn metrics(scale: f64, m: crate::theme::Metrics) -> (i32, i32, i32) {
+        let b = m.bar;
         (
-            (GLYPH * scale).round().max(1.0) as i32,
-            (DOCK_BAR_GAP * scale).round().max(0.0) as i32,
-            (PADDING * scale).round().max(0.0) as i32,
+            (b.glyph * scale).round().max(1.0) as i32,
+            (b.item_gap * scale).round().max(0.0) as i32,
+            (b.padding * scale).round().max(0.0) as i32,
         )
     }
 }
@@ -3725,17 +3775,22 @@ impl Module for DockBarModule {
         if count == 0 {
             return 0;
         }
-        let (icon, gap, padding) = Self::metrics(ctx.scale);
+        let (icon, gap, padding) = Self::metrics(ctx.scale, ctx.theme.metrics);
         let content = count as i32 * icon + (count.saturating_sub(1) as i32) * gap + padding * 2;
         content.max(0) as u16
     }
 
     fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, _width: u16) {
-        let (icon, gap, padding) = Self::metrics(ctx.scale);
+        let m = ctx.theme.metrics;
+        let (icon, gap, padding) = Self::metrics(ctx.scale, ctx.theme.metrics);
         let mut cursor = x + padding;
 
         for (index, item) in ctx.bar.dock_items.iter().enumerate() {
-            let opacity = if item.window.is_some() { 1.0 } else { 0.7 };
+            let opacity = if item.window.is_some() {
+                1.0
+            } else {
+                m.bar.pinned_opacity as f32
+            };
             let (px, py) = if ctx.vertical {
                 ((i32::from(canvas.width) - icon) / 2, cursor)
             } else {
@@ -3754,7 +3809,7 @@ impl Module for DockBarModule {
                     .map(|ch| ch.to_string())
                     .unwrap_or_else(|| "?".to_string());
                 let placeholder =
-                    crate::icons::placeholder(icon as u16, ctx.theme.accent, ctx.text, &initial);
+                    crate::icons::placeholder(icon as u16, ctx.theme, ctx.text, &initial);
                 blit(canvas, &placeholder, px, py, opacity);
             }
 
@@ -3773,6 +3828,8 @@ impl Module for DockBarModule {
                     ctx.theme.accent,
                     ctx.theme.border,
                     ctx.theme.bar_foreground,
+                    ctx.theme.metrics.dock,
+                    ctx.theme,
                 );
             }
 
@@ -3781,7 +3838,7 @@ impl Module for DockBarModule {
     }
 
     fn click(&mut self, offset: i32, _width: u16, ctx: &ModuleCtx<'_>) -> Option<ClickAction> {
-        let (icon, gap, padding) = Self::metrics(ctx.scale);
+        let (icon, gap, padding) = Self::metrics(ctx.scale, ctx.theme.metrics);
         let relative = offset - padding;
         let index = item_index(relative, icon, gap)?;
         let item = ctx.bar.dock_items.get(index)?;
@@ -3848,14 +3905,18 @@ impl Module for ClockModule {
     }
 
     fn measure(&self, ctx: &ModuleCtx<'_>) -> u16 {
-        let px = 11.5 * ctx.scale as f32;
-        ctx.text.measure_bold(&ctx.clock, px).0 as u16 + (PADDING * ctx.scale) as u16 * 2
+        let m = ctx.theme.metrics;
+
+        let px = ctx.font_size * ctx.scale as f32;
+        ctx.text.measure_bold(&ctx.clock, px).0 as u16 + (m.bar.padding * ctx.scale) as u16 * 2
     }
 
     fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, _width: u16) {
-        let px = 11.5 * ctx.scale as f32;
-        let baseline = ctx.height as f32 / 2.0 + px * 0.36;
-        let padding = (PADDING * ctx.scale) as i32;
+        let m = ctx.theme.metrics;
+
+        let px = ctx.font_size * ctx.scale as f32;
+        let baseline = ctx.height as f32 / 2.0 + px * m.text_baseline as f32;
+        let padding = (m.bar.padding * ctx.scale) as i32;
 
         if ctx.vertical {
             let (rotated_width, _) = ctx.text.rotated_size(&ctx.clock, px);
@@ -4015,6 +4076,9 @@ fn weekday_labels() -> Vec<String> {
 /// without a toolkit or a DBus calendar service.
 struct Calendar {
     window: Window,
+    /// Sizes and timings copied from the theme; refreshed when it is drawn.
+    metrics: crate::theme::Metrics,
+    animations: crate::theme::Animations,
     geometry: (i16, i16, u16, u16),
     year: i32,
     month: u32,
@@ -4027,9 +4091,25 @@ struct Calendar {
 }
 
 impl Calendar {
-    fn open(x11: &X11, anchor: (i16, i16), scale: f64, radius: u16) -> Result<Self> {
-        let width = ((7.0 * 36.0 + 20.0) * scale).round().max(1.0) as u16;
-        let height = ((34.0 + 24.0 + 6.0 * 28.0 + 14.0) * scale).round().max(1.0) as u16;
+    fn open(
+        x11: &X11,
+        anchor: (i16, i16),
+        scale: f64,
+        radius: u16,
+        metrics: crate::theme::Metrics,
+        animations: crate::theme::Animations,
+    ) -> Result<Self> {
+        let m = metrics.calendar;
+        let width = ((m.weeks as f64 * m.cell_width + 2.0 * m.padding) * scale)
+            .round()
+            .max(1.0) as u16;
+        let height = ((m.header_height
+            + m.weekday_height
+            + m.weeks as f64 * m.row_height
+            + m.bottom_padding)
+            * scale)
+            .round()
+            .max(1.0) as u16;
 
         let max_x = (i32::from(x11.width) - i32::from(width)).max(0);
         let x = (i32::from(anchor.0) - i32::from(width) / 2).clamp(0, max_x);
@@ -4074,6 +4154,8 @@ impl Calendar {
         let now = local_now().unwrap_or_else(|| unsafe { std::mem::zeroed() });
         Ok(Self {
             window,
+            metrics,
+            animations,
             geometry: (x as i16, y as i16, width, height),
             year: now.tm_year + 1900,
             month: (now.tm_mon + 1).max(1) as u32,
@@ -4096,13 +4178,14 @@ impl Calendar {
     }
 
     fn header_height(&self) -> i32 {
-        (34.0 * self.scale) as i32
+        (self.metrics.calendar.header_height * self.scale) as i32
     }
 
     fn header_buttons(&self) -> [(i32, i32); 4] {
         let (_, _, width, _) = self.geometry;
-        let pad = (10.0 * self.scale) as i32;
-        let button = (26.0 * self.scale) as i32;
+        let m = self.metrics.calendar;
+        let pad = (m.padding * self.scale) as i32;
+        let button = (m.button_width * self.scale) as i32;
         [
             (pad, button),
             (pad + button, button),
@@ -4136,8 +4219,10 @@ impl Calendar {
     }
 
     fn flash_active(&self) -> bool {
+        let a = self.animations;
+
         self.flash
-            .is_some_and(|(_, _, started)| started.elapsed() < CLICK_FLASH_DURATION)
+            .is_some_and(|(_, _, started)| started.elapsed() < a.flash_duration())
     }
 
     /// A click in the header arrows moves a month or a year. `false` means the
@@ -4184,38 +4269,50 @@ impl Calendar {
         }
     }
 
-    fn draw(&self, theme: &mut Theme, text: &TextEngine) -> Raster {
-        let (_, _, width, height) = self.geometry;
-        let mut canvas = match theme.image("menu", width, height) {
-            Some(background) => background,
-            None => Raster::new(width, height),
-        };
+    fn draw(&mut self, theme: &mut Theme, text: &TextEngine) -> Raster {
+        self.metrics = theme.metrics;
+        self.animations = theme.animations;
+        let m = self.metrics;
+        let a = self.animations;
 
-        let header_h = (34.0 * self.scale) as i32;
-        let weekday_h = (24.0 * self.scale) as i32;
-        let row_h = (28.0 * self.scale) as i32;
-        let px = 10.0 * self.scale as f32;
-        let small = 9.0 * self.scale as f32;
-        let cell_w = i32::from(width) / 7;
+        let (_, _, width, height) = self.geometry;
+        let menu_paint = theme.paints.menu.clone();
+        let menu_fallback = theme.menu_background;
+        let mut canvas = theme.surface(&menu_paint, width, height, menu_fallback);
+
+        let c = m.calendar;
+        let header_h = (c.header_height * self.scale) as i32;
+        let weekday_h = (c.weekday_height * self.scale) as i32;
+        let row_h = (c.row_height * self.scale) as i32;
+        let px = c.day_font_size as f32 * self.scale as f32;
+        let small = c.label_font_size as f32 * self.scale as f32;
+        let cell_w = i32::from(width) / c.weeks.max(1) as i32;
 
         if let Some(index) = self.hover_button
             && let Some((left, button_width)) = self.header_buttons().get(index).copied()
         {
             let top = (header_h - button_width) / 2;
             let button_size = button_width.clamp(1, i32::from(u16::MAX)) as u16;
-            if theme.has_asset("hover")
-                && let Some(image) = theme.image("hover", button_size, button_size)
-            {
-                blit(&mut canvas, &image, left, top, 1.0);
-            } else {
-                fill_squircle(
+            let hover = theme.paints.hover.clone();
+            let fallback = theme.hover_background;
+            let bounds = (
+                left as f32,
+                top as f32,
+                f32::from(button_size),
+                f32::from(button_size),
+            );
+            match crate::theme::squircle_rect(bounds.0, bounds.1, bounds.2, bounds.3) {
+                Some(path) => theme.paint_path(&mut canvas, bounds, &path, &hover, fallback, 1.0),
+                None => theme.paint_rect(
                     &mut canvas,
-                    left,
-                    top,
-                    button_size,
-                    button_size,
-                    theme.hover_background,
-                );
+                    bounds.0,
+                    bounds.1,
+                    bounds.2,
+                    bounds.3,
+                    &hover,
+                    fallback,
+                    1.0,
+                ),
             }
         }
 
@@ -4226,7 +4323,7 @@ impl Calendar {
             text,
             &title,
             i32::from(width) / 2,
-            header_h / 2 + (px * 0.36) as i32,
+            header_h / 2 + (px * m.text_baseline as f32) as i32,
             px,
             theme.menu_foreground,
             true,
@@ -4240,9 +4337,9 @@ impl Calendar {
                 text,
                 glyph,
                 left + button_width / 2,
-                header_h / 2 + (small * 0.36) as i32,
+                header_h / 2 + (small * m.text_baseline as f32) as i32,
                 small,
-                theme.menu_foreground.with_alpha(0xb0),
+                theme.menu_foreground_dim,
                 true,
             );
         }
@@ -4252,7 +4349,7 @@ impl Calendar {
         let days = days_in_month(self.year, self.month);
         let grid_top = header_h;
         let day_top = grid_top + weekday_h;
-        let muted = theme.menu_foreground.with_alpha(0x55);
+        let muted = theme.menu_foreground_quiet;
 
         for (index, label) in weekday_labels().iter().enumerate() {
             let centre = index as i32 * cell_w + cell_w / 2;
@@ -4261,9 +4358,9 @@ impl Calendar {
                 text,
                 label,
                 centre,
-                grid_top + weekday_h / 2 + (small * 0.36) as i32,
+                grid_top + weekday_h / 2 + (small * m.text_baseline as f32) as i32,
                 small,
-                theme.menu_foreground.with_alpha(0x90),
+                theme.menu_foreground_muted,
                 true,
             );
         }
@@ -4287,6 +4384,7 @@ impl Calendar {
                 px,
                 muted,
                 false,
+                m.text_baseline as f32,
             );
         }
 
@@ -4294,7 +4392,7 @@ impl Calendar {
             let index = first + day as i32 - 1;
             let col = index % 7;
             let row = index / 7;
-            if row >= 6 {
+            if row as usize >= c.weeks {
                 break;
             }
 
@@ -4307,14 +4405,31 @@ impl Calendar {
             });
 
             if is_today {
-                fill_squircle(
-                    &mut canvas,
-                    x + 3,
-                    y + 2,
-                    (cell_w - 6).max(1) as u16,
-                    (row_h - 4).max(1) as u16,
-                    theme.accent.with_alpha(0x60),
+                let inset_x = (c.today_inset_x * self.scale).round() as i32;
+                let inset_y = (c.today_inset_y * self.scale).round() as i32;
+                let today = theme.paints.today.clone();
+                let fallback = theme.calendar_today;
+                let pixel = (
+                    (x + inset_x) as f32,
+                    (y + inset_y) as f32,
+                    (cell_w - 2 * inset_x).max(1) as f32,
+                    (row_h - 2 * inset_y).max(1) as f32,
                 );
+                match crate::theme::squircle_rect(pixel.0, pixel.1, pixel.2, pixel.3) {
+                    Some(path) => {
+                        theme.paint_path(&mut canvas, pixel, &path, &today, fallback, 1.0)
+                    }
+                    None => theme.paint_rect(
+                        &mut canvas,
+                        pixel.0,
+                        pixel.1,
+                        pixel.2,
+                        pixel.3,
+                        &today,
+                        fallback,
+                        1.0,
+                    ),
+                }
             }
 
             draw_centered(
@@ -4322,7 +4437,7 @@ impl Calendar {
                 text,
                 &day.to_string(),
                 x + cell_w / 2,
-                y + row_h / 2 + (px * 0.36) as i32,
+                y + row_h / 2 + (px * m.text_baseline as f32) as i32,
                 px,
                 if is_today {
                     theme.accent
@@ -4340,11 +4455,11 @@ impl Calendar {
         };
         let next_days = days_in_month(next_year, next_month) as i32;
         let occupied = first + days as i32;
-        for day in 1..=(42 - occupied).max(0) {
+        for day in 1..=((c.weeks as i32 * 7) - occupied).max(0) {
             let index = occupied + day - 1;
             let col = index % 7;
             let row = index / 7;
-            if row >= 6 || day > next_days {
+            if row as usize >= c.weeks || day > next_days {
                 break;
             }
             draw_calendar_day(
@@ -4358,13 +4473,21 @@ impl Calendar {
                 px,
                 muted,
                 false,
+                m.text_baseline as f32,
             );
         }
 
         if let Some((x, y, started)) = self.flash {
-            let progress = started.elapsed().as_secs_f32() / CLICK_FLASH_DURATION.as_secs_f32();
+            let progress = started.elapsed().as_secs_f32() / a.flash_duration().as_secs_f32();
             if progress < 1.0 {
-                draw_click_flash(&mut canvas, (x, y), self.scale, progress, theme.accent);
+                crate::theme::draw_click_flash(
+                    &mut canvas,
+                    (x, y),
+                    self.scale,
+                    progress,
+                    theme.accent,
+                    &theme.animations.flash,
+                );
             }
         }
 
@@ -4377,8 +4500,8 @@ impl Calendar {
             f32::from(height),
             [0.0, 0.0, radius, radius],
             self.scale as f32,
-            theme.outline_top(),
-            theme.outline_bottom(),
+            theme.outline_top,
+            theme.outline_bottom,
             crate::theme::OmitEdge::Top,
         );
 
@@ -4399,13 +4522,14 @@ fn draw_calendar_day(
     px: f32,
     colour: crate::theme::Rgba,
     bold: bool,
+    baseline_fraction: f32,
 ) {
     draw_centered(
         canvas,
         text,
         &day.to_string(),
         x + cell_width / 2,
-        y + row_height / 2 + (px * 0.36) as i32,
+        y + row_height / 2 + (px * baseline_fraction) as i32,
         px,
         colour,
         bold,
@@ -4439,10 +4563,11 @@ impl ThumbPopup {
         scale: f64,
         radius: u16,
     ) -> Result<Option<Self>> {
-        let thumb_w = (150.0 * scale).round().max(24.0) as u32;
-        let thumb_h = (90.0 * scale).round().max(18.0) as u32;
-        let label_h = (18.0 * scale).round().max(10.0) as i32;
-        let padding = (8.0 * scale).round().max(4.0) as i32;
+        let t = theme.metrics.thumbnail;
+        let thumb_w = (t.width * scale).round().max(t.min_width) as u32;
+        let thumb_h = (t.height * scale).round().max(t.min_height) as u32;
+        let label_h = (t.label_height * scale).round().max(t.min_label_height) as i32;
+        let padding = (t.padding * scale).round().max(t.min_padding) as i32;
         let cell_w = thumb_w as i32 + padding * 2;
         let cell_h = thumb_h as i32 + label_h + padding * 2;
         let vertical = matches!(placement, ThumbPlacement::Left | ThumbPlacement::Right);
@@ -4543,12 +4668,11 @@ impl ThumbPopup {
             tracing::warn!(%err, "cannot shape the thumbnails");
         }
 
-        let mut canvas = match theme.image("menu", width, height) {
-            Some(background) => background,
-            None => Raster::new(width, height),
-        };
+        let menu_paint = theme.paints.menu.clone();
+        let menu_fallback = theme.menu_background;
+        let mut canvas = theme.surface(&menu_paint, width, height, menu_fallback);
         let mut slots = Vec::with_capacity(previews.len());
-        let label_px = (9.0 * scale) as f32;
+        let label_px = (t.font_size * scale) as f32;
 
         for (index, (target, image, title)) in previews.iter().enumerate() {
             let cell_x = padding + if vertical { 0 } else { index as i32 * cell_w };
@@ -4591,8 +4715,8 @@ impl ThumbPopup {
             f32::from(height),
             corners.radii(),
             scale as f32,
-            theme.outline_top(),
-            theme.outline_bottom(),
+            theme.outline_top,
+            theme.outline_bottom,
             omit,
         );
 
@@ -4696,6 +4820,9 @@ struct Scrollbar {
 
 struct Menu {
     window: Window,
+    /// Sizes and timings copied from the theme; refreshed when it is drawn.
+    metrics: crate::theme::Metrics,
+    animations: crate::theme::Animations,
     entries: Vec<crate::desktop::DesktopEntry>,
     /// Lowercased and folded comparison fields for `entries`, built once so a
     /// keystroke does not allocate them for every application.
@@ -4770,6 +4897,8 @@ impl Menu {
         scale: f64,
         radius: u16,
         show_icons: bool,
+        metrics: crate::theme::Metrics,
+        animations: crate::theme::Animations,
     ) -> Result<Self> {
         let (x, y, width, height) = geometry;
 
@@ -4831,6 +4960,8 @@ impl Menu {
 
         Ok(Self {
             window,
+            metrics,
+            animations,
             entries,
             prepared,
             filtered,
@@ -4873,23 +5004,27 @@ impl Menu {
 
     /// Keep the selected result inside the visible window.
     fn ensure_visible(&mut self) {
+        let m = self.metrics;
+
         let Some(selected) = self.selected else {
             return;
         };
 
         if selected < self.scroll {
             self.scroll = selected;
-        } else if selected >= self.scroll + MENU_ROWS {
-            self.scroll = selected + 1 - MENU_ROWS;
+        } else if selected >= self.scroll + m.launcher.rows {
+            self.scroll = selected + 1 - m.launcher.rows;
         }
 
-        let max_scroll = self.filtered.len().saturating_sub(MENU_ROWS);
+        let max_scroll = self.filtered.len().saturating_sub(m.launcher.rows);
         self.scroll = self.scroll.min(max_scroll);
     }
 
     /// Scroll the result list by `delta` rows. Returns true when it moved.
     fn scroll_by(&mut self, delta: isize) -> bool {
-        let max_scroll = self.filtered.len().saturating_sub(MENU_ROWS);
+        let m = self.metrics;
+
+        let max_scroll = self.filtered.len().saturating_sub(m.launcher.rows);
         if max_scroll == 0 {
             return false;
         }
@@ -4963,11 +5098,15 @@ impl Menu {
     }
 
     fn header_height(&self) -> i32 {
-        (MENU_HEADER_HEIGHT * self.scale).round().max(1.0) as i32
+        let m = self.metrics;
+
+        (m.launcher.header_height * self.scale).round().max(1.0) as i32
     }
 
     fn alphabet_width(&self) -> i32 {
-        (MENU_ALPHABET_WIDTH * self.scale).round().max(12.0) as i32
+        let m = self.metrics;
+
+        (m.launcher.alphabet_width * self.scale).round().max(12.0) as i32
     }
 
     fn content_width(&self) -> i32 {
@@ -4975,7 +5114,7 @@ impl Menu {
     }
 
     fn list_top(&self) -> i32 {
-        (25.0 * self.scale).round() as i32 + self.header_height()
+        (self.metrics.launcher.row_height * self.scale).round() as i32 + self.header_height()
     }
 
     fn current_section(&self) -> Option<usize> {
@@ -4995,9 +5134,9 @@ impl Menu {
 
     fn alphabet_track(&self) -> (i32, i32) {
         let height = i32::from(self.geometry.3);
-        let track_y = self.list_top() + (4.0 * self.scale) as i32;
+        let track_y = self.list_top() + (self.metrics.launcher.alphabet_inset * self.scale) as i32;
         let corner = i32::from(self.radius);
-        let bottom = corner.max((4.0 * self.scale) as i32);
+        let bottom = corner.max((self.metrics.launcher.alphabet_inset * self.scale) as i32);
         let track_height = height - track_y - bottom;
         (track_y, track_height)
     }
@@ -5010,8 +5149,9 @@ impl Menu {
         if track_height <= 0 {
             return Vec::new();
         }
-        let font = (9.0 * self.scale).max(8.0);
-        let gap = (font * 0.9).max(1.0) as i32;
+        let font = (self.metrics.launcher.alphabet_font_size * self.scale)
+            .max(self.metrics.launcher.alphabet_min_font_size);
+        let gap = (font * self.metrics.launcher.alphabet_step).max(1.0) as i32;
         let max_marks = (track_height / gap).max(1) as usize;
         let count = self.index_labels.len();
         let mut indices = Vec::new();
@@ -5063,10 +5203,12 @@ impl Menu {
     }
 
     fn jump_to_section(&mut self, index: usize) -> bool {
+        let m = self.metrics;
+
         let Some(section) = self.sections.get(index) else {
             return false;
         };
-        let max_scroll = self.filtered.len().saturating_sub(MENU_ROWS);
+        let max_scroll = self.filtered.len().saturating_sub(m.launcher.rows);
         self.scroll = section.first.min(max_scroll);
         self.selected = Some(section.first.min(self.filtered.len().saturating_sub(1)));
         self.dirty = true;
@@ -5074,22 +5216,31 @@ impl Menu {
     }
 
     fn scrollbar(&self) -> Option<Scrollbar> {
-        if self.filtered.len() <= MENU_ROWS {
+        let m = self.metrics;
+
+        if self.filtered.len() <= m.launcher.rows {
             return None;
         }
         let (_, _, _, height) = self.geometry;
         let content_width = self.content_width();
-        let margin = (6.0 * self.scale).round().max(3.0) as i32;
-        let track_width = (6.0 * self.scale).round().max(3.0) as i32;
+        let margin = (self.metrics.launcher.scrollbar_width * self.scale)
+            .round()
+            .max(self.metrics.launcher.scrollbar_min) as i32;
+        let track_width = (self.metrics.launcher.scrollbar_width * self.scale)
+            .round()
+            .max(self.metrics.launcher.scrollbar_min) as i32;
         let track_x = content_width - margin - track_width;
-        let track_y = self.list_top() + (4.0 * self.scale) as i32;
-        let track_height = i32::from(height) - track_y - (4.0 * self.scale) as i32;
+        let track_y = self.list_top() + (self.metrics.launcher.alphabet_inset * self.scale) as i32;
+        let track_height =
+            i32::from(height) - track_y - (self.metrics.launcher.scrollbar_gap * self.scale) as i32;
         if track_height <= 0 {
             return None;
         }
-        let thumb_height = ((MENU_ROWS as f32 / self.filtered.len() as f32) * track_height as f32)
-            .max(16.0 * self.scale as f32) as i32;
-        let max_scroll = self.filtered.len() - MENU_ROWS;
+        let thumb_height = ((m.launcher.rows as f32 / self.filtered.len() as f32)
+            * track_height as f32)
+            .max(self.metrics.launcher.scrollbar_min_thumb as f32 * self.scale as f32)
+            as i32;
+        let max_scroll = self.filtered.len() - m.launcher.rows;
         let thumb_y = track_y
             + ((track_height - thumb_height) as f32 * self.scroll as f32 / max_scroll as f32)
                 as i32;
@@ -5110,7 +5261,9 @@ impl Menu {
         let content_width = self.content_width();
         // Reserve the whole right-hand gutter, not just the painted thumb.
         // Clicking there must never fall through to the application row.
-        let gutter = (20.0 * self.scale).round().max(12.0) as i32;
+        let gutter = (self.metrics.launcher.scroll_hit_width * self.scale)
+            .round()
+            .max(self.metrics.launcher.scroll_hit_min) as i32;
         let hit_left = (content_width - gutter).max(0);
         (x >= hit_left && x < content_width && y >= self.list_top() && y < i32::from(height))
             .then_some(bar)
@@ -5152,7 +5305,7 @@ impl Menu {
 
     /// Row under a y coordinate inside the menu, excluding the search field.
     fn row_at(&self, y: i32) -> Option<usize> {
-        let row_height = (25.0 * self.scale).round() as i32;
+        let row_height = (self.metrics.launcher.row_height * self.scale).round() as i32;
         let list_top = self.list_top();
         if y < list_top {
             return None;
@@ -5207,6 +5360,8 @@ impl Menu {
     }
 
     fn click(&mut self, x: i32, y: i32) -> Option<String> {
+        let a = self.animations;
+
         if self.alphabet_contains(x, y) {
             if let Some(label_index) = self.alphabet_label_at(x, y)
                 && let Some(label) = self.index_labels.get(label_index)
@@ -5228,7 +5383,7 @@ impl Menu {
         let row = self.row_at(y)?;
         self.selected = Some(row);
         self.flash = Some((x, y, Instant::now()));
-        self.close_at = Some(Instant::now() + CLICK_FLASH_DURATION);
+        self.close_at = Some(Instant::now() + a.flash_duration());
         self.dirty = true;
         self.selected_command()
     }
@@ -5248,6 +5403,13 @@ impl Menu {
     /// depends on the query, the selection or the scroll position is painted
     /// over that copy.
     fn draw(&mut self, theme: &mut Theme, text: &TextEngine) {
+        // Sizes and timings are refreshed here so a hot-reloaded theme applies
+        // to a launcher that is already open.
+        self.metrics = theme.metrics;
+        self.animations = theme.animations;
+        let m = self.metrics;
+        let a = self.animations;
+
         let (_, _, width, height) = self.geometry;
 
         let current_section = if self.query.trim().is_empty() {
@@ -5263,8 +5425,8 @@ impl Menu {
             menu_background: theme.menu_background,
             menu_foreground: theme.menu_foreground,
             accent: theme.accent,
-            outline_top: theme.outline_top(),
-            outline_bottom: theme.outline_bottom(),
+            outline_top: theme.outline_top,
+            outline_bottom: theme.outline_bottom,
             section: current_section,
         };
         if self.base_key != Some(base_key) || self.base.is_none() {
@@ -5280,7 +5442,7 @@ impl Menu {
             // before the outline exactly like the rest of the surface fill.
             // Keeping it here means the cached outline is not covered by it on
             // the next frame.
-            let row_height = (25.0 * self.scale).round() as i32;
+            let row_height = (self.metrics.launcher.row_height * self.scale).round() as i32;
             let content_width = self.content_width();
             let alphabet_width = self.alphabet_width();
             fill_rect(
@@ -5289,7 +5451,7 @@ impl Menu {
                 row_height,
                 alphabet_width.max(0),
                 (i32::from(height) - row_height).max(0),
-                theme.menu_background.with_alpha(0xf0),
+                theme.panel_background,
             );
             fill_rect(
                 &mut base,
@@ -5297,22 +5459,23 @@ impl Menu {
                 row_height,
                 1,
                 (i32::from(height) - row_height).max(0),
-                theme.menu_foreground.with_alpha(0x20),
+                theme.divider,
             );
             if let Some(section) = current_section.and_then(|index| self.sections.get(index)) {
-                let padding = (PADDING * self.scale) as i32;
+                let padding = (m.bar.padding * self.scale) as i32;
                 fill_rect(
                     &mut base,
                     0,
                     row_height,
                     content_width.max(0),
                     self.header_height().max(0),
-                    theme.menu_background.with_alpha(0xf0),
+                    theme.panel_background,
                 );
-                let px = 10.0 * self.scale as f32;
-                let small = px * 0.9;
+                let px = self.metrics.launcher.font_size as f32 * self.scale as f32;
+                let small = px * self.metrics.launcher.section_font_scale as f32;
                 let header = self.header_height();
-                let baseline = row_height as f32 + header as f32 / 2.0 + small * 0.36;
+                let baseline =
+                    row_height as f32 + header as f32 / 2.0 + small * m.text_baseline as f32;
                 text.draw(
                     &mut base,
                     &section.label,
@@ -5329,7 +5492,7 @@ impl Menu {
                 list_top - 1,
                 content_width.max(0),
                 1,
-                theme.menu_foreground.with_alpha(0x20),
+                theme.divider,
             );
             self.stroke_outline(&mut base, theme);
             self.base = Some(base);
@@ -5346,19 +5509,21 @@ impl Menu {
             _ => canvas.data.fill(0),
         }
 
-        let row_height = (25.0 * self.scale).round() as i32;
+        let row_height = (self.metrics.launcher.row_height * self.scale).round() as i32;
         let list_top = self.list_top();
         let content_width = self.content_width();
         let alphabet_width = self.alphabet_width();
-        let padding = (PADDING * self.scale) as i32;
-        let px = 10.0 * self.scale as f32;
+        let padding = (m.bar.padding * self.scale) as i32;
+        let px = self.metrics.launcher.font_size as f32 * self.scale as f32;
         let icon_size = if self.show_icons {
-            (18.0 * self.scale).round().max(1.0) as u16
+            (self.metrics.launcher.icon_size * self.scale)
+                .round()
+                .max(1.0) as u16
         } else {
             0
         };
         let icon_gap = if self.show_icons {
-            (6.0 * self.scale).round() as i32
+            (self.metrics.launcher.icon_gap * self.scale).round() as i32
         } else {
             0
         };
@@ -5368,7 +5533,7 @@ impl Menu {
             padding
         };
 
-        let baseline = row_height as f32 / 2.0 + px * 0.36;
+        let baseline = row_height as f32 / 2.0 + px * m.text_baseline as f32;
         let query = if self.query.is_empty() {
             "Type to search…".to_string()
         } else {
@@ -5376,7 +5541,7 @@ impl Menu {
         };
 
         let colour = if self.query.is_empty() {
-            theme.menu_foreground.with_alpha(0x80)
+            theme.menu_foreground_faint
         } else {
             theme.menu_foreground
         };
@@ -5392,7 +5557,9 @@ impl Menu {
             padding + query_width.round() as i32 + 2
         };
         let caret_height = (px * 1.1).round().max(2.0) as i32;
-        let caret_width = (2.0 * self.scale).round().max(1.0) as i32;
+        let caret_width = (self.metrics.launcher.caret_width * self.scale)
+            .round()
+            .max(1.0) as i32;
         fill_rect(
             &mut canvas,
             caret_x,
@@ -5404,16 +5571,17 @@ impl Menu {
 
         if !self.query.is_empty() {
             let count = format!("{}", self.filtered.len());
-            let small = px * 0.85;
+            let small = px * self.metrics.launcher.count_font_scale as f32;
             let (count_width, _) = text.measure(&count, small);
-            let right = content_width - padding - (10.0 * self.scale) as i32;
+            let right =
+                content_width - padding - (self.metrics.launcher.count_inset * self.scale) as i32;
             text.draw(
                 &mut canvas,
                 &count,
                 (right - count_width.round() as i32) as f32,
                 baseline,
                 small,
-                theme.menu_foreground.with_alpha(0x90),
+                theme.menu_foreground_muted,
             );
         }
 
@@ -5422,7 +5590,7 @@ impl Menu {
             .iter()
             .enumerate()
             .skip(self.scroll)
-            .take(MENU_ROWS)
+            .take(m.launcher.rows)
         {
             let Some(entry) = self.entries.get(*index) else {
                 continue;
@@ -5430,7 +5598,7 @@ impl Menu {
 
             let row = offset.saturating_sub(self.scroll);
             let y = list_top + row as i32 * row_height;
-            let baseline = y as f32 + row_height as f32 / 2.0 + px * 0.36;
+            let baseline = y as f32 + row_height as f32 / 2.0 + px * m.text_baseline as f32;
 
             let colour = if self.selected == Some(offset) {
                 theme.selection
@@ -5448,9 +5616,7 @@ impl Menu {
                     .unwrap_or_default();
                 let icon = match self.icons.themed(&icon_name, icon_size) {
                     Some(icon) => icon,
-                    None => self
-                        .icons
-                        .placeholder(icon_size, theme.accent, text, &initial),
+                    None => self.icons.placeholder(icon_size, theme, text, &initial),
                 };
                 let icon_y = y + (row_height - i32::from(icon_size)) / 2;
                 blit(&mut canvas, &icon, padding, icon_y, 1.0);
@@ -5473,7 +5639,7 @@ impl Menu {
                 bar.track_y,
                 bar.track_width,
                 bar.track_height,
-                theme.bar_foreground.with_alpha(0x28),
+                theme.scrollbar_track,
             );
             fill_rect(
                 &mut canvas,
@@ -5481,7 +5647,7 @@ impl Menu {
                 bar.thumb_y,
                 bar.track_width,
                 bar.thumb_height,
-                theme.accent.with_alpha(0xb0),
+                theme.scrollbar_thumb,
             );
         }
 
@@ -5489,27 +5655,35 @@ impl Menu {
             .and_then(|index| self.sections.get(index))
             .map(|section| section.label.as_str());
         if !self.index_labels.is_empty() {
-            let font = ((9.0 * self.scale).max(8.0)) as f32;
+            let font = (m.launcher.alphabet_font_size * self.scale)
+                .max(m.launcher.alphabet_min_font_size) as f32;
             for (index, y) in self.alphabet_marks() {
                 let Some(label) = self.index_labels.get(index) else {
                     continue;
                 };
                 let (label_width, _) = text.measure(label, font);
                 let x = content_width as f32 + (alphabet_width as f32 - label_width) / 2.0;
-                let baseline = y as f32 + font * 0.36;
+                let baseline = y as f32 + font * m.text_baseline as f32;
                 let colour = if current_label == Some(label.as_str()) {
                     theme.accent
                 } else {
-                    theme.menu_foreground.with_alpha(0x90)
+                    theme.menu_foreground_muted
                 };
                 text.draw(&mut canvas, label, x, baseline, font, colour);
             }
         }
 
         if let Some((x, y, started)) = self.flash {
-            let progress = started.elapsed().as_secs_f32() / CLICK_FLASH_DURATION.as_secs_f32();
+            let progress = started.elapsed().as_secs_f32() / a.flash_duration().as_secs_f32();
             if progress < 1.0 {
-                draw_click_flash(&mut canvas, (x, y), self.scale, progress, theme.accent);
+                crate::theme::draw_click_flash(
+                    &mut canvas,
+                    (x, y),
+                    self.scale,
+                    progress,
+                    theme.accent,
+                    &theme.animations.flash,
+                );
             }
         }
 
@@ -5535,84 +5709,11 @@ impl Menu {
             f32::from(height),
             [0.0, 0.0, radius, radius],
             self.scale as f32,
-            theme.outline_top(),
-            theme.outline_bottom(),
+            theme.outline_top,
+            theme.outline_bottom,
             crate::theme::OmitEdge::Top,
         );
     }
-}
-
-/// Fill the Meego superellipse surface in a canvas.
-fn fill_squircle(
-    canvas: &mut Raster,
-    x: i32,
-    y: i32,
-    width: u16,
-    height: u16,
-    colour: crate::theme::Rgba,
-) {
-    if width == 0 || height == 0 {
-        return;
-    }
-    let Some(path) =
-        crate::theme::squircle_rect(x as f32, y as f32, f32::from(width), f32::from(height))
-    else {
-        return;
-    };
-    let Some(mut pixmap) = canvas.pixmap() else {
-        return;
-    };
-    let mut paint = tiny_skia::Paint::default();
-    paint.set_color(tiny_skia::Color::from_rgba8(
-        colour.r, colour.g, colour.b, colour.a,
-    ));
-    paint.anti_alias = true;
-    pixmap.fill_path(
-        &path,
-        &paint,
-        tiny_skia::FillRule::Winding,
-        tiny_skia::Transform::identity(),
-        None,
-    );
-}
-
-/// Fill a rounded rectangle in a canvas.
-fn fill_rounded_rect(
-    canvas: &mut Raster,
-    x: i32,
-    y: i32,
-    width: u16,
-    height: u16,
-    radius: f32,
-    colour: crate::theme::Rgba,
-) {
-    if width == 0 || height == 0 {
-        return;
-    }
-    let Some(path) = crate::theme::rounded_rect(
-        x as f32,
-        y as f32,
-        f32::from(width),
-        f32::from(height),
-        radius,
-    ) else {
-        return;
-    };
-    let Some(mut pixmap) = canvas.pixmap() else {
-        return;
-    };
-    let mut paint = tiny_skia::Paint::default();
-    paint.set_color(tiny_skia::Color::from_rgba8(
-        colour.r, colour.g, colour.b, colour.a,
-    ));
-    paint.anti_alias = true;
-    pixmap.fill_path(
-        &path,
-        &paint,
-        tiny_skia::FillRule::Winding,
-        tiny_skia::Transform::identity(),
-        None,
-    );
 }
 
 /// Fill an axis-aligned rectangle in a canvas.
@@ -5652,6 +5753,8 @@ mod tests {
     fn calendar_navigation_wraps_across_years() {
         let mut calendar = Calendar {
             window: 0,
+            metrics: crate::theme::Metrics::default(),
+            animations: crate::theme::Animations::default(),
             geometry: (0, 0, 283, 250),
             year: 2026,
             month: 1,
@@ -5675,6 +5778,8 @@ mod tests {
     fn calendar_header_hover_tracks_and_clears_the_arrow_button() {
         let mut calendar = Calendar {
             window: 0,
+            metrics: crate::theme::Metrics::default(),
+            animations: crate::theme::Animations::default(),
             geometry: (0, 0, 283, 250),
             year: 2026,
             month: 1,

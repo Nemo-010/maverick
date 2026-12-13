@@ -186,7 +186,9 @@ pub fn draw_frame(
     let background = theme.bar_background;
     let strip_height = metrics.title_height.min(height);
     let radius = if metrics.radius == 0 {
-        (9.0 * scale).round().max(4.0) as u16
+        (theme.metrics.frame.fallback_radius * scale)
+            .round()
+            .max(theme.metrics.frame.fallback_min_radius) as u16
     } else {
         metrics.radius
     };
@@ -218,9 +220,9 @@ pub fn draw_frame(
     let mut canvas = Raster::new(width, strip);
 
     let (outline_top, outline_bottom) = if focused {
-        (theme.outline_top_focused(), theme.outline_bottom_focused())
+        (theme.outline_top_focused, theme.outline_bottom_focused)
     } else {
-        (theme.outline_top(), theme.outline_bottom())
+        (theme.outline_top, theme.outline_bottom)
     };
 
     // A pulse redraws the strip at 60 Hz for a quarter of a second. Keep the
@@ -309,13 +311,23 @@ pub fn draw_frame(
     }
 
     if let Some((x, y, progress)) = flash {
-        draw_click_flash(&mut canvas, (x, y), scale, progress, theme.accent);
+        crate::theme::draw_click_flash(
+            &mut canvas,
+            (x, y),
+            scale,
+            progress,
+            theme.accent,
+            &theme.animations.flash,
+        );
     }
     if let Some(pulse) = pulse {
+        let frame_metrics = theme.metrics.frame;
         let progress = pulse.progress.clamp(0.0, 1.0);
         if pulse.maximize {
-            let thickness = (2.0 * scale as f32).max(1.0);
-            let max_inset = (f32::from(metrics.side) - thickness - 1.0).max(1.0);
+            let thickness = (frame_metrics.pulse_thickness * scale).max(1.0) as f32;
+            let max_inset =
+                (f32::from(metrics.side) - thickness - frame_metrics.pulse_inset_margin as f32)
+                    .max(1.0);
             let inset = (max_inset * (1.0 - progress)).round().max(0.0);
             if inset > 0.0 {
                 let corner = (radius as f32 - inset).max(0.0);
@@ -327,11 +339,11 @@ pub fn draw_frame(
                     (f32::from(height) - 2.0 * inset).max(1.0),
                     [corner; 4],
                     thickness,
-                    theme.accent.with_alpha(220),
+                    theme.ring,
                 );
             }
         } else {
-            let fade = (1.0 - progress).powf(1.2);
+            let fade = (1.0 - progress).powf(frame_metrics.pulse_fade_exponent as f32);
             crate::theme::paint_surface_outline(
                 &mut canvas,
                 0.0,
@@ -339,8 +351,14 @@ pub fn draw_frame(
                 f32::from(width),
                 f32::from(height),
                 [radius as f32; 4],
-                ((1.0 + 2.0 * fade) * scale as f32).max(1.0),
-                theme.accent.with_alpha((220.0 * fade) as u8),
+                ((frame_metrics.pulse_width_from
+                    + (frame_metrics.pulse_width_to - frame_metrics.pulse_width_from)
+                        * f64::from(fade))
+                    * scale)
+                    .max(1.0) as f32,
+                theme
+                    .ring
+                    .with_alpha((f32::from(theme.ring.a) * fade) as u8),
             );
         }
     }
@@ -360,10 +378,12 @@ pub fn draw_frame(
         outline_top.over(theme.bar_background),
         outline_bottom.over(theme.bar_background),
         pulse,
-        theme.accent,
         theme.bar_background,
         scale,
         focused,
+        theme.metrics.frame,
+        theme.ring,
+        theme.ring_edge,
         cache,
     )?;
 
@@ -396,19 +416,29 @@ fn draw_strip_base(
     // strip size, which is what a vector title bar is for: one SVG, any width,
     // no tiling seam.
     let background_opacity = theme.background_opacity;
-    if strip_height > 0
-        && let Some(background) = theme.image_ref("title", width, strip_height)
-    {
-        blit(canvas, background, 0, 0, background_opacity);
+    if strip_height > 0 {
+        let title_paint = theme.paints.title.clone();
+        let title_fallback = theme.bar_background;
+        theme.paint_rect(
+            canvas,
+            0.0,
+            0.0,
+            f32::from(width),
+            f32::from(strip_height),
+            &title_paint,
+            title_fallback,
+            background_opacity,
+        );
         if focused {
+            let (tint_top, tint_bottom) = (theme.title_tint_top, theme.title_tint_bottom);
             crate::theme::paint_vertical_gradient(
                 canvas,
                 0.0,
                 0.0,
                 f32::from(width),
                 f32::from(strip_height),
-                theme.accent.with_alpha(0x18),
-                theme.accent.with_alpha(0x04),
+                tint_top,
+                tint_bottom,
             );
         }
     }
@@ -430,6 +460,7 @@ fn draw_strip_base(
             );
         }
 
+        let pin_off_opacity = theme.metrics.frame.pin_off_opacity as f32;
         if pin
             && let Some(image) =
                 theme.image_ref("button-pin", button_size as u16, button_size as u16)
@@ -440,19 +471,20 @@ fn draw_strip_base(
                 image,
                 i32::from(metrics.side),
                 y,
-                if above { 1.0 } else { 0.55 },
+                if above { 1.0 } else { pin_off_opacity },
             );
             if above {
-                for row in y + button_size - 2..y + button_size {
+                let underline = theme.metrics.frame.pin_underline as i32;
+                for row in y + button_size - underline..y + button_size {
                     for col in i32::from(metrics.side)..i32::from(metrics.side) + button_size {
                         if row < 0 || col < 0 {
                             continue;
                         }
                         let offset = ((row * i32::from(width) + col) * 4) as usize;
-                        canvas.data[offset] = theme.accent.r;
-                        canvas.data[offset + 1] = theme.accent.g;
-                        canvas.data[offset + 2] = theme.accent.b;
-                        canvas.data[offset + 3] = 0xff;
+                        canvas.data[offset] = theme.pin_accent.r;
+                        canvas.data[offset + 1] = theme.pin_accent.g;
+                        canvas.data[offset + 2] = theme.pin_accent.b;
+                        canvas.data[offset + 3] = theme.pin_accent.a;
                     }
                 }
             }
@@ -480,8 +512,9 @@ fn draw_strip_base(
                 );
             }
 
+            let unfocused_opacity = theme.metrics.frame.unfocused_button_opacity as f32;
             if let Some(image) = theme.image_ref(name, button_size as u16, button_size as u16) {
-                let colour = if focused { 1.0 } else { 0.55 };
+                let colour = if focused { 1.0 } else { unfocused_opacity };
                 blit(canvas, image, button_x, i32::from(metrics.side), colour);
             }
 
@@ -513,7 +546,7 @@ fn draw_strip_base(
         let colour = if focused {
             theme.bar_foreground
         } else {
-            theme.bar_foreground.with_alpha(0xa0)
+            theme.title_foreground_unfocused
         };
 
         text.draw(canvas, &title, title_left as f32, baseline, px, colour);
@@ -586,10 +619,12 @@ fn paint_frame_edges(
     outline_top: crate::theme::Rgba,
     outline_bottom: crate::theme::Rgba,
     pulse: Option<Pulse>,
-    accent: crate::theme::Rgba,
     background: crate::theme::Rgba,
     scale: f64,
     focused: bool,
+    frame_metrics: crate::theme::Frame,
+    ring: crate::theme::Rgba,
+    ring_edge: crate::theme::Rgba,
     cache: &mut DecorCache,
 ) -> Result<()> {
     if width == 0 || height == 0 {
@@ -704,7 +739,7 @@ fn paint_frame_edges(
         Ok(())
     };
 
-    let outline_thickness = (scale as f32).round().max(1.0) as u16;
+    let outline_thickness = (frame_metrics.outline_width * scale).round().max(1.0) as u16;
     let outline_bottom_pixel = [outline_bottom.r, outline_bottom.g, outline_bottom.b, 0xff];
     if side_height > 0 && outline_thickness > 0 {
         let t = usize::from(outline_thickness);
@@ -749,7 +784,7 @@ fn paint_frame_edges(
     // title strip, otherwise the curve is the only part with no rim.
     let corner_span = u32::from(radius)
         .saturating_add(u32::from(outline_thickness))
-        .saturating_add(2)
+        .saturating_add(frame_metrics.corner_arc_margin as u32)
         .min(u32::from(width))
         .min(u32::from(height));
     if radius > 0 && corner_span > 2 {
@@ -786,10 +821,11 @@ fn paint_frame_edges(
     if let Some(pulse) = pulse {
         let progress = pulse.progress.clamp(0.0, 1.0);
         if pulse.maximize {
-            let thickness = (2.0 * scale as f32).round().max(1.0) as u16;
-            let max_inset = side_band.saturating_sub(thickness + 1);
+            let thickness = (frame_metrics.pulse_thickness * scale).round().max(1.0) as u16;
+            let max_inset =
+                side_band.saturating_sub(thickness + frame_metrics.pulse_inset_margin as u16);
             let inset = (f32::from(max_inset) * (1.0 - progress)).round() as u16;
-            let pulse_colour = accent.with_alpha(230).over(background);
+            let pulse_colour = ring_edge.over(background);
             let pixel = [pulse_colour.r, pulse_colour.g, pulse_colour.b, 0xff];
             for offset in inset..inset.saturating_add(thickness) {
                 if offset >= side_band || offset * 2 >= width {
@@ -800,9 +836,14 @@ fn paint_frame_edges(
                 paint_row(offset, pixel)?;
             }
         } else {
-            let fade = (1.0 - progress).powf(1.2);
-            let band = ((1.0 + 1.0 * fade) * scale as f32).round().max(1.0) as u16;
-            let pulse_colour = accent.with_alpha((220.0 * fade) as u8).over(background);
+            let fade = (1.0 - progress).powf(frame_metrics.pulse_fade_exponent as f32);
+            let width = frame_metrics.edge_pulse_width_from
+                + (frame_metrics.edge_pulse_width_to - frame_metrics.edge_pulse_width_from)
+                    * f64::from(fade);
+            let band = (width * scale).round().max(1.0) as u16;
+            let pulse_colour = ring
+                .with_alpha((f32::from(ring.a) * fade) as u8)
+                .over(background);
             let pixel = [pulse_colour.r, pulse_colour.g, pulse_colour.b, 0xff];
             let band = band.min(side_band).min(bottom_band).max(1);
             for offset in 1..band {
@@ -849,66 +890,6 @@ fn paint_button_hover(
         &path,
         &paint,
         tiny_skia::FillRule::Winding,
-        tiny_skia::Transform::identity(),
-        None,
-    );
-}
-
-fn draw_click_flash(
-    canvas: &mut Raster,
-    point: (i32, i32),
-    scale: f64,
-    progress: f32,
-    accent: crate::theme::Rgba,
-) {
-    let progress = progress.clamp(0.0, 1.0);
-    let fade = (1.0 - progress).powf(1.4);
-    let radius = ((4.0 + 21.0 * progress) * scale as f32).max(1.0);
-    let Some(mut pixmap) = canvas.pixmap() else {
-        return;
-    };
-    let Some(path) = tiny_skia::PathBuilder::from_circle(point.0 as f32, point.1 as f32, radius)
-    else {
-        return;
-    };
-    let mut paint = tiny_skia::Paint::default();
-    paint.set_color(tiny_skia::Color::from_rgba8(
-        accent.r,
-        accent.g,
-        accent.b,
-        (150.0 * fade) as u8,
-    ));
-    paint.anti_alias = true;
-    pixmap.fill_path(
-        &path,
-        &paint,
-        tiny_skia::FillRule::Winding,
-        tiny_skia::Transform::identity(),
-        None,
-    );
-
-    let Some(ring) = tiny_skia::PathBuilder::from_circle(
-        point.0 as f32,
-        point.1 as f32,
-        (radius * 0.72).max(1.0),
-    ) else {
-        return;
-    };
-    let mut stroke = tiny_skia::Paint::default();
-    stroke.set_color(tiny_skia::Color::from_rgba8(
-        accent.r,
-        accent.g,
-        accent.b,
-        (220.0 * fade) as u8,
-    ));
-    stroke.anti_alias = true;
-    pixmap.stroke_path(
-        &ring,
-        &stroke,
-        &tiny_skia::Stroke {
-            width: (2.0 * scale as f32).max(1.0),
-            ..Default::default()
-        },
         tiny_skia::Transform::identity(),
         None,
     );
