@@ -149,6 +149,23 @@ impl PanelRow {
     }
 }
 
+/// What a press on the panel landed on.
+///
+/// The three cases are different on purpose: a heading must not dismiss the
+/// panel, because a heading is part of it, while a click on the background
+/// around the rows must.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PanelPress {
+    /// A slider row, already moved to the pointer.
+    Slider(PanelAction),
+    /// A row that runs an action.
+    Action(PanelAction),
+    /// A row with nothing to do: a heading or a separator.
+    Inert,
+    /// The panel's own background, outside every row.
+    Background,
+}
+
 /// A row's position in device pixels, for hit testing.
 #[derive(Debug, Clone, Copy)]
 struct Slot {
@@ -162,6 +179,9 @@ struct Slot {
 pub struct Panel {
     window: Window,
     pub title: String,
+    /// A short right-aligned note in the header, e.g. the audio backend. Drawn
+    /// in the muted colour so it reads as a detail rather than a second title.
+    pub subtitle: String,
     rows: Vec<PanelRow>,
     geometry: (i16, i16, u16, u16),
     scale: f64,
@@ -243,6 +263,7 @@ impl Panel {
         Ok(Self {
             window,
             title: title.into(),
+            subtitle: String::new(),
             rows,
             geometry: (x as i16, y as i16, width, height),
             scale,
@@ -278,11 +299,14 @@ impl Panel {
     }
 
     /// Track the pointer for the hover highlight. Returns true when it moved.
+    ///
+    /// Only rows that respond to a click take the highlight: a hover wash over a
+    /// section heading would promise an action that does not exist.
     pub fn pointer_motion(&mut self, _x: i32, y: i32) -> bool {
         if self.drag.is_some() {
             return false;
         }
-        let hover = self.row_at(y);
+        let hover = self.row_at(y).filter(|index| self.actionable(*index));
         if hover == self.hover {
             return false;
         }
@@ -300,19 +324,77 @@ impl Panel {
     }
 
     /// A press starts a slider drag, or acts on a plain row.
-    pub fn press(&mut self, x: i32, y: i32) -> Option<PanelAction> {
-        let index = self.row_at(y)?;
-        if self.rows.get(index)?.slider.is_some() {
-            self.drag = Some(index);
-            return self.slider_action(index, x);
+    pub fn press(&mut self, x: i32, y: i32) -> PanelPress {
+        let Some(index) = self.row_at(y) else {
+            return PanelPress::Background;
+        };
+        let Some(row) = self.rows.get(index) else {
+            return PanelPress::Background;
+        };
+        if row.slider.is_none() {
+            return match row.action.clone() {
+                Some(action) => PanelPress::Action(action),
+                None => PanelPress::Inert,
+            };
         }
-        self.rows.get(index).and_then(|row| row.action.clone())
+        // The volume is computed before the drag starts: a row whose track has
+        // no width yet has no position to map, and it must not leave the panel
+        // waiting for a release.
+        let Some(volume) = self.volume_at(index, x) else {
+            return PanelPress::Inert;
+        };
+        self.drag = Some(index);
+        let off = row.off;
+        if let Some(row) = self.rows.get_mut(index) {
+            row.slider = Some(volume);
+            // A muted row keeps reading "muted": changing its volume is not
+            // the same as unmuting it.
+            row.value = if off {
+                "muted".to_string()
+            } else {
+                format!("{volume}%")
+            };
+            self.dirty = true;
+        }
+        match self.action_for(index, volume) {
+            Some(action) => PanelPress::Slider(action),
+            None => PanelPress::Inert,
+        }
     }
 
-    /// A motion during a drag moves the slider. Returns the new value's action.
+    /// Whether a row responds to a click or to the pointer at all.
+    fn actionable(&self, index: usize) -> bool {
+        self.rows
+            .get(index)
+            .is_some_and(|row| row.slider.is_some() || row.action.is_some())
+    }
+
+    /// Whether a point is over a slider row.
+    pub fn over_slider(&self, _x: i32, y: i32) -> bool {
+        self.row_at(y)
+            .and_then(|index| self.rows.get(index))
+            .is_some_and(|row| row.slider.is_some())
+    }
+
+    /// A motion during a drag moves the slider.
+    ///
+    /// The row's value is updated here, before the backend is told, so the knob
+    /// follows the pointer at pointer speed instead of waiting for a round trip
+    /// through the sound server. The monitor's next published state replaces it
+    /// with the authoritative value.
     pub fn drag_to(&mut self, x: i32) -> Option<PanelAction> {
         let index = self.drag?;
-        self.slider_action(index, x)
+        let volume = self.volume_at(index, x)?;
+        if let Some(row) = self.rows.get_mut(index) {
+            row.slider = Some(volume);
+            row.value = if row.off {
+                "muted".to_string()
+            } else {
+                format!("{volume}%")
+            };
+            self.dirty = true;
+        }
+        self.action_for(index, volume)
     }
 
     /// Release ends a drag. Returns true when a drag was in progress, so the
@@ -321,17 +403,20 @@ impl Panel {
         self.drag.take().is_some()
     }
 
-    /// The action for a slider position, or the row's action when it has no
-    /// slider.
-    fn slider_action(&self, index: usize, x: i32) -> Option<PanelAction> {
-        let row = self.rows.get(index)?;
+    /// The volume a slider position means.
+    fn volume_at(&self, index: usize, x: i32) -> Option<u8> {
         let slot = self.slots.get(index)?;
         let (start, width) = slot.track?;
         if width <= 0 {
-            return row.action.clone();
+            return None;
         }
         let fraction = ((x - start) as f64 / f64::from(width)).clamp(0.0, 1.0);
-        let volume = (fraction * f64::from(self.max_volume)).round() as u8;
+        Some((fraction * f64::from(self.max_volume)).round() as u8)
+    }
+
+    /// The action that sets `index` to `volume`.
+    fn action_for(&self, index: usize, volume: u8) -> Option<PanelAction> {
+        let row = self.rows.get(index)?;
         Some(PanelAction::SetVolume {
             target: target_of(row),
             volume,
@@ -476,7 +561,8 @@ impl Panel {
         let track_right = track_end - knob as i32;
         let track_width = (track_right - track_left).max(1);
 
-        // Title.
+        // Title, with an optional note on the far right. The note is a detail
+        // ("which backend"), so it is muted and smaller than the title.
         text.draw_bold(
             &mut canvas,
             &self.title,
@@ -485,6 +571,18 @@ impl Panel {
             title_px,
             theme.menu_foreground,
         );
+        if !self.subtitle.is_empty() {
+            let note_px = title_px * 0.85;
+            let (note_w, _) = text.measure(&self.subtitle, note_px);
+            text.draw(
+                &mut canvas,
+                &self.subtitle,
+                (i32::from(width) - padding - note_w.round() as i32) as f32,
+                header as f32 / 2.0 + note_px * baseline_fraction,
+                note_px,
+                theme.menu_foreground_quiet,
+            );
+        }
         crate::theme::fill_rect_opacity(
             &mut canvas,
             0,
@@ -626,32 +724,85 @@ impl Panel {
                     let start = track_left;
                     let centre = top + row_h / 2;
 
-                    // Empty track.
-                    theme.paint_rect(
-                        &mut canvas,
+                    // The track and its filled portion are squircles, not
+                    // plain rectangles: a bar with square ends next to a round
+                    // knob reads as two different controls. The radius is half
+                    // the track height, so the empty track is a capsule and the
+                    // filled part keeps the same rounded ends.
+                    let track_y = (centre - i32::from(slider_height) / 2) as f32;
+                    let track_radius = f32::from(slider_height) / 2.0;
+                    let track_bounds = (
                         start as f32,
-                        (centre - i32::from(slider_height) / 2) as f32,
+                        track_y,
                         track_width as f32,
                         f32::from(slider_height),
-                        &theme.paints.slider_track,
-                        theme.bar_foreground.with_alpha(0x28),
-                        metrics.track_opacity as f32,
                     );
-                    // Filled portion.
+                    match crate::theme::squircle_surface(
+                        track_bounds.0,
+                        track_bounds.1,
+                        track_bounds.2,
+                        track_bounds.3,
+                        track_radius,
+                        roundness,
+                    ) {
+                        Some(path) => theme.paint_path(
+                            &mut canvas,
+                            track_bounds,
+                            &path,
+                            &theme.paints.slider_track,
+                            theme.bar_foreground.with_alpha(0x28),
+                            metrics.track_opacity as f32,
+                        ),
+                        None => theme.paint_rect(
+                            &mut canvas,
+                            track_bounds.0,
+                            track_bounds.1,
+                            track_bounds.2,
+                            track_bounds.3,
+                            &theme.paints.slider_track,
+                            theme.bar_foreground.with_alpha(0x28),
+                            metrics.track_opacity as f32,
+                        ),
+                    }
+
+                    // Filled portion, with the same rounded ends.
                     let filled = (track_width as f64 * f64::from(volume)
                         / f64::from(self.max_volume.max(1)))
                     .round() as i32;
                     if filled > 0 {
-                        theme.paint_rect(
-                            &mut canvas,
+                        let fill = (
                             start as f32,
-                            (centre - i32::from(slider_height) / 2) as f32,
+                            track_y,
                             filled as f32,
                             f32::from(slider_height),
-                            &theme.paints.slider_fill,
-                            theme.accent,
-                            metrics.fill_opacity as f32,
                         );
+                        match crate::theme::squircle_surface(
+                            fill.0,
+                            fill.1,
+                            fill.2,
+                            fill.3,
+                            track_radius,
+                            roundness,
+                        ) {
+                            Some(path) => theme.paint_path(
+                                &mut canvas,
+                                fill,
+                                &path,
+                                &theme.paints.slider_fill,
+                                theme.accent,
+                                metrics.fill_opacity as f32,
+                            ),
+                            None => theme.paint_rect(
+                                &mut canvas,
+                                fill.0,
+                                fill.1,
+                                fill.2,
+                                fill.3,
+                                &theme.paints.slider_fill,
+                                theme.accent,
+                                metrics.fill_opacity as f32,
+                            ),
+                        }
                     }
                     // Knob.
                     let knob_x = start + filled;
@@ -824,6 +975,7 @@ mod tests {
         Panel {
             window: 0,
             title: title.to_string(),
+            subtitle: String::new(),
             rows,
             geometry: (0, 0, width, height),
             scale,
@@ -997,28 +1149,54 @@ mod tests {
 
         // The far right is the panel's ceiling, which is 100% by default: a
         // slider must not be able to blow a speaker by accident.
-        let full = panel.press(start + width, y).expect("an action");
-        match full {
-            PanelAction::SetVolume { volume, .. } => assert_eq!(volume, 100),
+        match panel.press(start + width, y) {
+            PanelPress::Slider(PanelAction::SetVolume { volume, .. }) => assert_eq!(volume, 100),
             other => panic!("expected a volume action, got {other:?}"),
         }
         panel.release();
 
-        let silent = panel.press(start, y).expect("an action");
-        match silent {
-            PanelAction::SetVolume { volume, .. } => assert_eq!(volume, 0),
+        match panel.press(start, y) {
+            PanelPress::Slider(PanelAction::SetVolume { volume, .. }) => assert_eq!(volume, 0),
             other => panic!("expected a volume action, got {other:?}"),
         }
         panel.release();
 
-        let half = panel.press(start + width / 2, y).expect("an action");
-        match half {
-            PanelAction::SetVolume { volume, .. } => assert!(
+        match panel.press(start + width / 2, y) {
+            PanelPress::Slider(PanelAction::SetVolume { volume, .. }) => assert!(
                 (47..=53).contains(&volume),
                 "half the track is about 50% of 100, got {volume}"
             ),
             other => panic!("expected a volume action, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_heading_is_not_the_outside_of_the_panel() {
+        // A heading rows sits inside the panel, so clicking one must not dismiss
+        // it the way a click on the background does.
+        let mut theme = theme();
+        let text = text();
+        let mut panel = headless(sound_rows(), "Sound");
+        panel.draw(&mut theme, &text);
+
+        let heading = panel.slots[0];
+        assert!(panel.rows[0].heading, "row 0 is the section heading");
+        assert_eq!(
+            panel.press(10, heading.top + heading.height / 2),
+            PanelPress::Inert,
+            "a heading does nothing and keeps the panel open"
+        );
+        assert!(
+            !panel.over_slider(10, heading.top + heading.height / 2),
+            "and a heading never takes the slider cursor"
+        );
+        assert!(
+            !panel.pointer_motion(10, heading.top + heading.height / 2),
+            "nor the hover highlight"
+        );
+
+        // The padding above the first row is the background, which closes it.
+        assert_eq!(panel.press(10, 1), PanelPress::Background);
     }
 
     #[test]
@@ -1034,7 +1212,7 @@ mod tests {
         let (start, width) = slot.track.expect("a track");
         let y = slot.top + slot.height / 2;
         match panel.press(start + width, y) {
-            Some(PanelAction::SetVolume { volume, .. }) => assert_eq!(volume, 100),
+            PanelPress::Slider(PanelAction::SetVolume { volume, .. }) => assert_eq!(volume, 100),
             other => panic!("expected 100, got {other:?}"),
         }
         panel.release();
@@ -1051,7 +1229,7 @@ mod tests {
         let (start, width) = slot.track.expect("a track");
         let y = slot.top + slot.height / 2;
         match panel.press(start + width, y) {
-            Some(PanelAction::SetVolume { volume, .. }) => assert_eq!(volume, 150),
+            PanelPress::Slider(PanelAction::SetVolume { volume, .. }) => assert_eq!(volume, 150),
             other => panic!("expected 150, got {other:?}"),
         }
     }
@@ -1088,7 +1266,7 @@ mod tests {
         let action = panel.press(10, slot.top + slot.height / 2);
         assert_eq!(
             action,
-            Some(PanelAction::Command("bluetooth-toggle".into()))
+            PanelPress::Action(PanelAction::Command("bluetooth-toggle".into()))
         );
     }
 
@@ -1338,6 +1516,169 @@ mod tests {
     }
 
     #[test]
+    fn a_slider_moves_under_the_pointer_without_waiting_for_the_backend() {
+        // The bug this guards: the row only changed when the monitor published
+        // a new state, so a drag looked completely dead until the sound server
+        // answered. The row must follow the pointer immediately.
+        let mut theme = theme();
+        let text = text();
+        let mut panel = headless(sound_rows(), "Sound");
+        panel.draw(&mut theme, &text);
+
+        let (index, slot) = first_slider(&panel);
+        let (start, width) = slot.track.expect("a track");
+        let y = slot.top + slot.height / 2;
+        let before = panel.rows[index].value.clone();
+
+        panel.press(start + width / 2, y);
+        let after_press = panel.rows[index].value.clone();
+        assert_ne!(
+            before, after_press,
+            "the row follows the press: {before} -> {after_press}"
+        );
+        assert!(panel.dirty, "and the panel wants a repaint");
+
+        // And it keeps following while dragged.
+        panel.dirty = false;
+        panel.drag_to(start + width / 4);
+        assert!(panel.dirty, "a drag keeps repainting");
+        let quarter = panel.rows[index].slider.expect("a value");
+        assert!(
+            (20..=30).contains(&quarter),
+            "a quarter across 100% is about 25%, got {quarter}"
+        );
+    }
+
+    #[test]
+    fn a_slider_reports_its_hover_for_the_cursor() {
+        let mut theme = theme();
+        let text = text();
+        let mut panel = headless(sound_rows(), "Sound");
+        panel.draw(&mut theme, &text);
+
+        let (_, slot) = first_slider(&panel);
+        let y = slot.top + slot.height / 2;
+        assert!(panel.over_slider(10, y), "a slider row is draggable");
+
+        // A heading is not.
+        let heading_y = panel.slots[0].top + panel.slots[0].height / 2;
+        assert!(!panel.over_slider(10, heading_y), "a heading is not");
+    }
+
+    #[test]
+    fn a_muted_row_keeps_saying_muted_while_it_is_dragged() {
+        // Adjusting a muted output must not silently unmute it, so the value
+        // column keeps reading "muted" while the knob moves.
+        let mut theme = theme();
+        let text = text();
+        let rows = vec![
+            PanelRow::slider(
+                "Speakers",
+                50,
+                PanelAction::SetVolume {
+                    target: PanelTarget::Sink(0),
+                    volume: 50,
+                },
+            )
+            .with_off(true),
+        ];
+        let mut panel = headless(rows, "Sound");
+        panel.draw(&mut theme, &text);
+        panel.rows[0].value = "muted".into();
+
+        let (_, slot) = first_slider(&panel);
+        let (start, width) = slot.track.expect("a track");
+        let y = slot.top + slot.height / 2;
+        panel.press(start + width / 2, y);
+        assert_eq!(panel.rows[0].value, "muted");
+    }
+
+    #[test]
+    fn the_header_splits_the_title_from_its_note() {
+        // "Sound" on the left and the backend on the far right, in the muted
+        // colour: the two used to be one string, which read as a single title.
+        let mut theme = theme();
+        let text = text();
+        let mut panel = headless(sound_rows(), "Sound");
+        panel.subtitle = "pactl".into();
+        let with_note = panel.draw(&mut theme, &text);
+
+        let mut plain = headless(sound_rows(), "Sound");
+        let without = plain.draw(&mut theme, &text);
+
+        let changed = with_note
+            .data
+            .chunks_exact(4)
+            .zip(without.data.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(changed > 0, "the note is drawn");
+
+        // The note lives in the right half of the header, the title in the left.
+        let width = usize::from(with_note.width);
+        let header_rows = usize::from(with_note.height / 6);
+        let right_changed = with_note
+            .data
+            .chunks_exact(4)
+            .zip(without.data.chunks_exact(4))
+            .enumerate()
+            .filter(|(index, (a, b))| {
+                let x = index % width;
+                let y = index / width;
+                a != b && x > width / 2 && y < header_rows
+            })
+            .count();
+        assert!(right_changed > 0, "the note is right-aligned in the header");
+    }
+
+    #[test]
+    fn the_slider_track_is_a_squircle_like_the_knob() {
+        // A square-ended bar next to a round knob reads as two controls. The
+        // squircle property that matters is the corner: the track's top-left
+        // pixel is cut away, while the same pixel in the middle is painted.
+        let mut theme = theme();
+        let text = text();
+        let mut panel = headless(sound_rows(), "Sound");
+        // Zero the sliders so the *empty* track's colour is what is sampled; a
+        // heading is not a slider and must keep its kind, or `first_slider`
+        // finds the wrong row.
+        panel
+            .rows
+            .iter_mut()
+            .filter(|row| row.slider.is_some())
+            .for_each(|row| row.slider = Some(0));
+        let raster = panel.draw(&mut theme, &text);
+
+        let (_, slot) = first_slider(&panel);
+        let (start, width) = slot.track.expect("a track");
+        let slider_height = crate::theme::Panel::default().slider_height as i32;
+        let track_top = slot.top + slot.height / 2 - slider_height / 2;
+
+        let px = |x: i32, y: i32| {
+            let at = (usize::try_from(y).unwrap_or(0) * usize::from(raster.width)
+                + usize::try_from(x).unwrap_or(0))
+                * 4;
+            [raster.data[at], raster.data[at + 1], raster.data[at + 2]]
+        };
+        // The row's own background, sampled just outside the track at the same
+        // height, is what a cut-away corner should look like.
+        let background = px(start - 3, track_top);
+        let corner = px(start, track_top);
+        let middle = px(start + width / 2, track_top);
+
+        let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(&b).all(|(x, y)| x.abs_diff(*y) <= 8);
+
+        assert!(
+            near(corner, background),
+            "the track's corner is cut away: corner {corner:?} vs background {background:?}"
+        );
+        assert!(
+            !near(middle, background),
+            "the middle of the track is painted: {middle:?} vs {background:?}"
+        );
+    }
+
+    #[test]
     fn set_rows_only_dirties_when_something_changed() {
         let mut theme = theme();
         let text = text();
@@ -1389,7 +1730,8 @@ mod visual {
         let (width, height) = measure(&metrics, &rows, scale);
         let mut panel = Panel {
             window: 0,
-            title: "Sound (pactl)".into(),
+            title: "Sound".into(),
+            subtitle: "pactl".into(),
             rows,
             geometry: (0, 0, width, height),
             scale,

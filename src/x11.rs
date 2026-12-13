@@ -201,6 +201,10 @@ pub struct Cursors {
     pub resize_h: u32,
     pub resize_v: u32,
     pub resize_diag: u32,
+    /// The plain arrow, used to put a window back to "no special cursor".
+    pub left_ptr: u32,
+    /// The hand, for something clickable such as a slider or a button.
+    pub hand: u32,
 }
 
 impl Cursors {
@@ -210,6 +214,8 @@ impl Cursors {
             resize_h: x11rb::NONE,
             resize_v: x11rb::NONE,
             resize_diag: x11rb::NONE,
+            left_ptr: x11rb::NONE,
+            hand: x11rb::NONE,
         }
     }
 }
@@ -240,6 +246,11 @@ impl X11 {
             resize_h: make(108)?,
             resize_v: make(116)?,
             resize_diag: make(120)?,
+            // XC_left_ptr and XC_hand2: the two cursors a clickable surface
+            // needs, so a slider says it can be dragged and a row says it can
+            // be clicked.
+            left_ptr: make(68)?,
+            hand: make(60)?,
         };
 
         let _ = self.conn.close_font(font);

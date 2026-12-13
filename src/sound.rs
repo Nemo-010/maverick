@@ -1,20 +1,38 @@
 //! Audio state, read without forking on every tick.
 //!
 //! The bar used to run `pactl` twice a second, forever. Two process creations a
-//! second is the single most expensive thing the bar did, and `pactl` is not on
-//! every system: an ALSA-only install has `amixer`, and a PipeWire install has
-//! `wpctl`. This module picks whichever the machine actually has, once, and then
-//! keeps the state current on a background thread, so the WM's own thread only
-//! ever reads a number out of a mutex.
+//! second is the single most expensive thing the bar did, so the state is now
+//! kept current on a background thread and the WM's own thread only ever reads a
+//! number out of a mutex.
 //!
-//! The update strategy depends on what the backend can do:
+//! Three programs can answer, and they are not equally useful:
 //!
-//! * `pactl subscribe` is a stream of events. One long-lived child process
-//!   means volume changes arrive instantly and cost nothing while idle.
-//! * `wpctl` and `amixer` have no such stream, so the thread polls them at a
-//!   deliberately slow cadence. A volume change is a human action; being up to
-//!   two seconds late is invisible, and it costs one fork per two seconds
-//!   instead of two per second.
+//! | | `pactl` | `wpctl` | `amixer` |
+//! |---|---|---|---|
+//! | the default output's volume and mute | yes | yes | yes |
+//! | every output, with a name and a description | `list sinks` | `status`, a drawn tree | no |
+//! | every application playing | `list sink-inputs` | `status` | no |
+//! | make an output the default, by name | yes | only by node id | no |
+//! | change events | `subscribe` | no | no |
+//!
+//! So the order is by capability, not by which program happens to be installed
+//! first: `pactl`, then `wpctl`, then `amixer`. On PipeWire, `pactl` talks to
+//! `pipewire-pulse`, which serves the same audio graph — nothing is lost by
+//! going through the compatibility layer, and the two features the panel is
+//! built around (a slider per output, a slider per application) only exist
+//! there. `wpctl` is the fallback for a PipeWire install without
+//! `pipewire-pulse`, where it still reports the master volume; `amixer` is the
+//! last resort when no sound server is running at all.
+//!
+//! Being installed is not the same as working: `pactl` can be present on a
+//! machine with no `pipewire-pulse` behind it, and `wpctl` on one that runs
+//! plain PulseAudio. Each candidate is therefore probed by running it, and the
+//! choice is remade while nothing answers — so a sound server that starts after
+//! the WM is picked up, instead of leaving the bar silent for the whole session.
+//!
+//! With `pactl`, `subscribe` is a stream of events: one long-lived child means
+//! volume changes arrive instantly and cost nothing while idle. The other two
+//! have no such stream, so the thread polls them at a deliberately slow cadence.
 //!
 //! Everything degrades: no sound server, no tools, or a backend that stops
 //! answering all leave the module reporting "unavailable" rather than failing
@@ -161,6 +179,23 @@ pub enum Command {
     SetDefaultSink { name: String },
 }
 
+/// What wakes the monitor thread.
+///
+/// Both the sound server's events and the WM's commands arrive on the same
+/// channel, so the thread blocks once and reacts to either straight away.
+/// Draining the commands only after the event stream produced a line left a
+/// click queued until something else happened on the sound server, which made
+/// every slider in the panel look dead: the click was heard, the monitor just
+/// never woke up to act on it.
+enum Signal {
+    /// `pactl subscribe` printed a line: something changed.
+    Event,
+    /// The event stream closed, so the child that was feeding it is gone.
+    StreamEnded,
+    /// The WM asked for a change.
+    Command(Command),
+}
+
 #[derive(Default)]
 struct Shared {
     state: SoundState,
@@ -171,7 +206,7 @@ struct Shared {
 
 pub struct SoundHost {
     shared: Arc<Mutex<Shared>>,
-    commands: Sender<Command>,
+    commands: Sender<Signal>,
     /// The loudest a command may ask for, as a percentage.
     ceiling: u8,
     /// The monitor thread, kept so it is not detached silently; it is never
@@ -201,13 +236,16 @@ impl SoundHost {
             },
             generation: AtomicU64::new(0),
         }));
-        let (commands, requests) = mpsc::channel();
+        let (commands, signals) = mpsc::channel();
+        // The event reader sends on the same channel the WM does, so the
+        // monitor thread needs a sender of its own to hand to it.
+        let waker = commands.clone();
 
         let thread_shared = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
             .name("maverick-sound".into())
             .spawn(move || {
-                if let Err(err) = run(thread_shared, requests, backend, ceiling) {
+                if let Err(err) = run(thread_shared, signals, waker, backend, ceiling) {
                     tracing::debug!(%err, "the audio monitor stopped");
                 }
             })
@@ -217,7 +255,9 @@ impl SoundHost {
             .ok();
 
         if backend == Backend::None {
-            tracing::info!("no audio backend found (wpctl, pactl and amixer are all missing)");
+            tracing::info!(
+                "no audio backend answered; wpctl, pactl and amixer are either missing or cannot reach a server"
+            );
         } else {
             tracing::info!(backend = backend.program(), "audio backend");
         }
@@ -233,6 +273,14 @@ impl SoundHost {
     /// The loudest a command may ask for, as a percentage.
     pub fn ceiling(&self) -> u8 {
         self.ceiling
+    }
+
+    /// The backend's program name, for the panel's header.
+    pub fn backend_name(&self) -> &'static str {
+        self.shared
+            .lock()
+            .map(|shared| shared.state.backend.program())
+            .unwrap_or("none")
     }
 
     /// The current state, copied out of the mutex.
@@ -255,7 +303,7 @@ impl SoundHost {
     pub fn send(&self, command: Command) {
         // A dead monitor leaves the bar's display stale but working; there is
         // nothing useful to report per click.
-        let _ = self.commands.send(command);
+        let _ = self.commands.send(Signal::Command(command));
     }
 }
 
@@ -265,19 +313,40 @@ impl Default for SoundHost {
     }
 }
 
-/// Which program to use, in order of how directly it reaches the running sound
-/// server. Checked once: the result does not change while the WM runs.
+/// Which program to use, in order of how much it can tell us.
+///
+/// Capability, not availability: `pactl` lists outputs and applications and
+/// streams its changes, `wpctl` reports only the master volume on any WirePlumber
+/// old enough to matter, and `amixer` has one mixer and no server. See the module
+/// documentation for the full comparison.
 pub fn detect_backend() -> Backend {
-    for (program, backend) in [
-        ("wpctl", Backend::WirePlumber),
-        ("pactl", Backend::Pulse),
-        ("amixer", Backend::Alsa),
-    ] {
-        if which(program) {
+    detect_backend_with(&|program| which(program) && answers(program))
+}
+
+/// [`detect_backend`] with the test for "this one can be used" passed in, so the
+/// order can be checked without a sound server to point it at.
+fn detect_backend_with(usable: &dyn Fn(&str) -> bool) -> Backend {
+    for backend in [Backend::Pulse, Backend::WirePlumber, Backend::Alsa] {
+        if usable(backend.program()) {
             return backend;
         }
     }
     Backend::None
+}
+
+/// Whether a program can actually reach a sound server.
+///
+/// One cheap call per candidate, because "installed" and "connected" are
+/// different things: a `pactl` without `pipewire-pulse` behind it fails, and so
+/// does a `wpctl` on a machine whose session manager is plain PulseAudio.
+fn answers(program: &str) -> bool {
+    let args: &[&str] = match program {
+        "pactl" => &["info"],
+        "wpctl" => &["get-volume", "@DEFAULT_AUDIO_SINK@"],
+        "amixer" => &["get", "Master"],
+        _ => return false,
+    };
+    capture(program, args).is_some()
 }
 
 /// Whether `program` is on `PATH`, without spawning it.
@@ -294,77 +363,118 @@ fn which(program: &str) -> bool {
     })
 }
 
+/// Take one signal into the loop's accumulators.
+fn absorb(signal: Signal, event: &mut bool, stream_ended: &mut bool, drained: &mut Vec<Command>) {
+    match signal {
+        Signal::Event => *event = true,
+        Signal::StreamEnded => *stream_ended = true,
+        Signal::Command(command) => drained.push(command),
+    }
+}
+
 fn run(
     shared: Arc<Mutex<Shared>>,
-    requests: Receiver<Command>,
-    backend: Backend,
+    signals: Receiver<Signal>,
+    waker: Sender<Signal>,
+    mut backend: Backend,
     ceiling: u8,
 ) -> anyhow::Result<()> {
-    if backend == Backend::None {
-        // Nothing to monitor. Drain commands so the sender never errors, and
-        // keep the thread alive so the host's handle stays meaningful.
-        for command in requests {
-            let _ = command;
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        return Ok(());
-    }
-
     // The first read happens here, so the bar has a value on its first paint.
-    publish(&shared, read_with_ceiling(backend, ceiling));
+    let first = read_with_ceiling(backend, ceiling);
+    let mut answered = first.available;
+    publish(&shared, first);
 
     let mut subscriber = if backend.streams() {
-        spawn_subscriber()
+        spawn_subscriber(waker.clone())
     } else {
         None
     };
 
     loop {
-        // A backend with an event stream blocks on it; the others sleep. Either
-        // way the WM thread is untouched.
-        let event = match subscriber.as_mut() {
-            Some(child) => {
-                let line = read_line(child);
-                match line {
-                    Some(_) => true,
-                    // The subscriber died (the sound server restarted). Drop it
-                    // and fall back to polling, then try again later.
-                    None => {
-                        subscriber = None;
-                        false
-                    }
-                }
-            }
-            None => {
-                std::thread::sleep(if backend.streams() { RETRY } else { POLL });
-                true
-            }
+        // Block until either the sound server says something or the WM asks for
+        // something. Only a backend without an event stream wakes on a timer,
+        // and a backend that is not there at all is retried at the slow
+        // cadence rather than dropped for the session.
+        let wait = match (backend, subscriber.is_some()) {
+            (Backend::None, _) => Some(RETRY),
+            (_, true) => None,
+            (_, false) if backend.streams() => Some(RETRY),
+            (_, false) => Some(POLL),
         };
+        let first = match wait {
+            None => match signals.recv() {
+                Ok(signal) => Some(signal),
+                Err(_) => return Ok(()),
+            },
+            Some(timeout) => match signals.recv_timeout(timeout) {
+                Ok(signal) => Some(signal),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            },
+        };
+
+        let mut event = false;
+        let mut stream_ended = false;
+        let mut drained = Vec::new();
+        if let Some(signal) = first {
+            absorb(signal, &mut event, &mut stream_ended, &mut drained);
+        }
+        while let Ok(signal) = signals.try_recv() {
+            absorb(signal, &mut event, &mut stream_ended, &mut drained);
+        }
+
+        // The child died (the sound server restarted). Drop it and fall back to
+        // polling, then try again later.
+        if stream_ended && let Some(mut child) = subscriber.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
 
         // Commands are applied before the re-read, so a click's effect is what
         // gets published rather than the value from before it.
-        let mut drained = Vec::new();
-        while let Ok(command) = requests.try_recv() {
-            drained.push(command);
-        }
         let had_commands = !drained.is_empty();
         for command in &drained {
             apply(backend, command, ceiling);
         }
 
-        if event || had_commands {
-            publish(&shared, read_with_ceiling(backend, ceiling));
+        // A stream that ended forces a read too: the state decides whether the
+        // subscriber is re-armed, and re-arming against a stale "available"
+        // would spawn a child that dies at once, over and over.
+        if event || had_commands || stream_ended {
+            let state = read_with_ceiling(backend, ceiling);
+            answered = state.available;
+            publish(&shared, state);
         }
 
         // A backend that stopped answering is retried at the slow cadence, and
         // the subscriber is re-armed once it answers again.
-        if subscriber.is_none() && backend.streams() {
-            let state = shared
-                .lock()
-                .map(|shared| shared.state.clone())
-                .unwrap_or_default();
-            if state.available {
-                subscriber = spawn_subscriber();
+        if subscriber.is_none() && backend.streams() && answered {
+            subscriber = spawn_subscriber(waker.clone());
+        }
+
+        // Look again for something that works. A session can start with the WM
+        // before the sound server, and `pactl` may be installed where only
+        // `wpctl` can connect; either way the bar must not stay silent until the
+        // next login.
+        if !answered {
+            let found = detect_backend();
+            if found != backend {
+                tracing::info!(
+                    from = backend.program(),
+                    to = found.program(),
+                    "audio backend changed"
+                );
+                if let Some(mut child) = subscriber.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                backend = found;
+                let state = read_with_ceiling(backend, ceiling);
+                answered = state.available;
+                publish(&shared, state);
+                if backend.streams() && answered {
+                    subscriber = spawn_subscriber(waker.clone());
+                }
             }
         }
     }
@@ -382,30 +492,70 @@ fn publish(shared: &Arc<Mutex<Shared>>, state: SoundState) {
     shared.generation.fetch_add(1, Ordering::Relaxed);
 }
 
-/// One blocking line from the subscriber, or `None` when it has gone.
-fn read_line(child: &mut Child) -> Option<String> {
-    let stdout = child.stdout.as_mut()?;
-    let mut line = String::new();
-    let mut reader = BufReader::new(stdout);
-    match reader.read_line(&mut line) {
-        Ok(0) | Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            None
-        }
-        Ok(_) => Some(line),
-    }
+/// Whether a `pactl subscribe` line reports something the bar or the panel
+/// draws.
+///
+/// The stream also reports every client connecting and disconnecting, and a read
+/// is a client connection: reacting to those would make each read queue the next
+/// one, so the monitor would fork `pactl` continuously instead of idling. Only
+/// the objects on screen count — an output, an application, and the server's own
+/// defaults, which is what a default-output change is reported as.
+fn is_relevant_event(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("Event ") else {
+        return false;
+    };
+    let Some((_, target)) = rest.split_once(" on ") else {
+        return false;
+    };
+    let object = target.split([' ', '#']).next().unwrap_or_default();
+    matches!(object, "sink" | "sink-input" | "server")
 }
 
-fn spawn_subscriber() -> Option<Child> {
-    Process::new("pactl")
+/// Start `pactl subscribe` and a thread that forwards its lines as signals.
+///
+/// The reader runs on its own thread so the monitor can block on the channel
+/// rather than on the pipe: a silent event stream must not hold back a command.
+fn spawn_subscriber(signals: Sender<Signal>) -> Option<Child> {
+    let mut child = Process::new("pactl")
         .env("LC_ALL", "C")
         .arg("subscribe")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .stdin(Stdio::null())
         .spawn()
-        .ok()
+        .ok()?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let reader = std::thread::Builder::new()
+        .name("maverick-sound-events".into())
+        .spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if !is_relevant_event(&line) {
+                            continue;
+                        }
+                        if signals.send(Signal::Event).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            let _ = signals.send(Signal::StreamEnded);
+        });
+    if reader.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    Some(child)
 }
 
 /// Read the current state from the backend.
@@ -1082,5 +1232,60 @@ mod tests {
         assert!(!Backend::WirePlumber.streams());
         assert!(!Backend::Alsa.streams());
         assert!(!Backend::None.streams());
+    }
+
+    #[test]
+    fn pactl_wins_when_more_than_one_backend_answers() {
+        // Every candidate is installed and answers, which is what a PipeWire
+        // desktop looks like: pipewire-pulse serves the PulseAudio protocol next
+        // to WirePlumber. Only pactl can list the outputs and the applications,
+        // so it must be the one chosen.
+        let both = detect_backend_with(&|_| true);
+        assert_eq!(both, Backend::Pulse);
+
+        // A PipeWire install without the PulseAudio layer: wpctl is all there is.
+        let only_wpctl = detect_backend_with(&|program| program == "wpctl");
+        assert_eq!(only_wpctl, Backend::WirePlumber);
+
+        // Nothing but a mixer.
+        let only_amixer = detect_backend_with(&|program| program == "amixer");
+        assert_eq!(only_amixer, Backend::Alsa);
+
+        // Installed but unable to connect: the probe is what says so, not the
+        // presence of the binary.
+        let none_answers = detect_backend_with(&|_| false);
+        assert_eq!(none_answers, Backend::None);
+    }
+
+    #[test]
+    fn the_capability_order_is_pactl_then_wpctl_then_amixer() {
+        let order: Vec<&str> = [Backend::Pulse, Backend::WirePlumber, Backend::Alsa]
+            .iter()
+            .map(|backend| backend.program())
+            .collect();
+        assert_eq!(order, vec!["pactl", "wpctl", "amixer"]);
+    }
+
+    #[test]
+    fn a_read_cannot_wake_the_monitor_through_its_own_client() {
+        // The event stream reports every client that connects, and a read opens
+        // five of them. Reacting to those would make each read schedule the
+        // next one: the monitor would fork `pactl` forever instead of idling.
+        assert!(!is_relevant_event("Event 'new' on client #71\n"));
+        assert!(!is_relevant_event("Event 'remove' on client #71\n"));
+        assert!(!is_relevant_event("Event 'change' on source #50\n"));
+
+        // What the panel draws, and what the bar shows.
+        assert!(is_relevant_event("Event 'change' on sink #50\n"));
+        assert!(is_relevant_event("Event 'new' on sink-input #78\n"));
+        assert!(is_relevant_event("Event 'remove' on sink-input #78\n"));
+        assert!(is_relevant_event("Event 'change' on server #4294967295\n"));
+
+        // Anything that does not look like an event is not one.
+        assert!(!is_relevant_event(""));
+        assert!(!is_relevant_event(
+            "Connection failure: Connection refused\n"
+        ));
+        assert!(!is_relevant_event("Event 'change'\n"));
     }
 }

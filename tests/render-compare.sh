@@ -35,7 +35,11 @@ XVFB_PID=$!
 export DISPLAY="$DISPLAY_NUM"
 sleep 0.6
 printf 'Xft.dpi: %s\n' "$DPI" | xrdb -nocpp -merge 2>/dev/null || true
-snap() { ffmpeg -hide_banner -loglevel error -f x11grab -video_size 1600x900 -i "$DISPLAY_NUM" -frames:v 1 "$1" -y; }
+# `draw_mouse 0` matters: x11grab paints the pointer into the capture by default,
+# and the two binaries are captured one after the other in the same server, so the
+# pointer is never in the same place twice. Without this the comparison reports a
+# cursor-shaped difference over an otherwise identical desktop.
+snap() { ffmpeg -hide_banner -loglevel error -f x11grab -draw_mouse 0 -video_size 1600x900 -i "$DISPLAY_NUM" -frames:v 1 "$1" -y; }
 capture() {
     binary=$1; tag=$2; out="$OUT/$tag"; mkdir -p "$out"
     "$binary" --log maverick=warn >"$WORK/$tag.log" 2>&1 &
