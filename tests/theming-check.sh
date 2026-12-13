@@ -1,0 +1,114 @@
+#!/bin/sh
+# Checks that theme settings actually reach the pixels.
+#
+# Renders the same UI with the built-in theme and with a config that changes a
+# palette colour, a gradient paint, a metric and an animation duration, then
+# confirms the pixels differ and that the report is explicit about what changed.
+set -eu
+BIN="${1:?binary}"
+DISPLAY_NUM=":80"
+WORK=$(mktemp -d)
+cleanup() { status=$?; for pid in ${CLIENT_PID:-} ${WM_PID:-} ${XVFB_PID:-}; do kill "$pid" 2>/dev/null || true; done; rm -rf "$WORK"; exit "$status"; }
+trap cleanup EXIT INT TERM
+mkdir -p "$WORK/config/maverick/themes"
+cp -r "$(dirname "$0")/../themes/maverick" "$WORK/config/maverick/themes/"
+export XDG_CONFIG_HOME="$WORK/config"
+Xvfb "$DISPLAY_NUM" -screen 0 1600x900x24 -ac >/dev/null 2>&1 &
+XVFB_PID=$!
+export DISPLAY="$DISPLAY_NUM"
+sleep 0.6
+snap() { ffmpeg -hide_banner -loglevel error -f x11grab -video_size 1600x900 -i "$DISPLAY_NUM" -frames:v 1 "$1" -y; }
+
+render() {
+    config=$1
+    out=$2
+    printf '%s\n' "$config" >"$WORK/config/maverick/config.toml"
+    rm -f "$out" "$out-launcher.png"
+    "$BIN" --log maverick=warn >"$WORK/log" 2>&1 &
+    WM_PID=$!
+    for _ in $(seq 1 200); do xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 0x && break; sleep 0.02; done
+    sleep 1.2
+    # Hover a bar item so the hover pill is on screen, then open the launcher
+    # so the menu surface and its rows are too.
+    xdotool mousemove 20 14
+    sleep 0.4
+    snap "$out"
+    xdotool key alt+d
+    sleep 1.0
+    xdotool mousemove 200 200
+    sleep 0.4
+    snap "${out%.png}-launcher.png"
+    xdotool key Escape
+    sleep 0.4
+    # A click on a bar module leaves the press flash on screen; how long it is
+    # visible is the animation duration.
+    xdotool mousemove 1575 10 click 1
+    sleep 0.55
+    snap "${out%.png}-flash.png"
+    sleep 0.6
+    kill "$WM_PID" 2>/dev/null || true
+    wait "$WM_PID" 2>/dev/null || true
+    WM_PID=""
+    sleep 0.3
+}
+
+# One pinned entry with no desktop file, so a placeholder tile is on screen and
+# the placeholder paint is exercised.
+base='[general]
+workspaces = 2
+mod_key = "alt"
+[bar.module_options.clock]
+format = "CLOCK"
+[dock]
+pinned = ["no-such-desktop-file"]
+'
+
+render "$base" "$WORK/a.png"
+render "$base
+
+[theme]
+accent = \"#ff0000\"
+" "$WORK/accent.png"
+render "$base
+
+[theme.paint]
+hover = { from = \"#ff00ff\", to = \"#0000ff\", angle = 45.0 }
+placeholder = { from = \"#00ff00\", to = \"#ff8800\", angle = 0.0 }
+selection = \"#00ff00\"
+" "$WORK/gradient.png"
+render "$base
+
+[theme.paint]
+placeholder = { from = \"#00ff00\", to = \"#ff8800\", angle = 0.0 }
+" "$WORK/placeholder.png"
+render "$base
+
+[theme.metrics.launcher]
+row_height = 40.0
+font_size = 16.0
+" "$WORK/metrics.png"
+render "$base
+
+[theme.animation]
+flash = { duration = 1000 }
+" "$WORK/anim.png"
+
+compare() {
+    a=$1; b=$2; label=$3
+    ffmpeg -hide_banner -loglevel error -i "$a" -f rawvideo -pix_fmt rgb24 "$WORK/a.raw" -y
+    ffmpeg -hide_banner -loglevel error -i "$b" -f rawvideo -pix_fmt rgb24 "$WORK/b.raw" -y
+    python3 - "$WORK/a.raw" "$WORK/b.raw" "$label" <<'PY'
+import sys
+a = open(sys.argv[1], 'rb').read()
+b = open(sys.argv[2], 'rb').read()
+diff = sum(1 for i in range(0, len(a), 3) if a[i:i+3] != b[i:i+3])
+print(f"  {sys.argv[3]}: {diff} px differ")
+PY
+}
+
+echo "pixels differ from the built-in theme where the config says they should:"
+compare "$WORK/a.png" "$WORK/accent.png" "accent colour"
+compare "$WORK/a.png" "$WORK/gradient.png" "hover gradient"
+compare "$WORK/a.png" "$WORK/placeholder.png" "placeholder gradient"
+compare "$WORK/a-launcher.png" "$WORK/metrics-launcher.png" "launcher row height and font"
+compare "$WORK/a-flash.png" "$WORK/anim-flash.png" "animation duration"

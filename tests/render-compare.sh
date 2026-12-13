@@ -23,6 +23,12 @@ DISPLAY_NUM=":83"
 WORK="$OUT/work"
 mkdir -p "$WORK/config/maverick"
 printf '[general]\nworkspaces = 2\nmod_key = "alt"\n\n[bar.module_options.clock]\nformat = "CLOCK"\n' >"$WORK/config/maverick/config.toml"
+# Install the shipped theme where the loader looks for it, so the comparison
+# exercises the SVG assets and not only the built-in vector fallbacks.
+if [ -d "$(dirname "$0")/../themes/maverick" ]; then
+    mkdir -p "$WORK/config/maverick/themes"
+    cp -r "$(dirname "$0")/../themes/maverick" "$WORK/config/maverick/themes/"
+fi
 export XDG_CONFIG_HOME="$WORK/config"
 Xvfb "$DISPLAY_NUM" -screen 0 1600x900x24 -ac >/dev/null 2>&1 &
 XVFB_PID=$!

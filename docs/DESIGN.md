@@ -73,13 +73,13 @@ src/
   tray/off.rs   the stub for a build without D-Bus
   xembed.rs     the older XEmbed tray manager
 
-maverick-ui/    shared theme, text, raster and wallpaper primitives
+maverick-ui/    shared theme, metrics, text, raster and wallpaper primitives
 maverick-login/ greetd greeter and its greetd/xsession packaging
 maverick-lockscreen/ PAM-authenticated X11 lock screen
 maverick-power-management/ idle lock, DPMS, battery, lid and suspend policy
-themes/         the default SVG assets and their palette
+themes/         the default SVG assets, palette, sizes and timings
 examples/       a commented configuration
-tests/          the Xvfb session and the performance harness
+tests/          the Xvfb session, theming check and performance harness
 ```
 
 Every `*/off.rs` exists so that both builds compile the same callers. The
