@@ -26,7 +26,11 @@ use crate::theme::{Raster, Rgba};
 const THEME_SIZES: &[u32] = &[512, 256, 192, 128, 96, 64, 48, 32, 24, 16];
 
 pub struct IconCache {
-    cache: HashMap<(String, u16), Raster>,
+    /// `None` records a name that has no icon file, so a row without art does
+    /// not walk the theme directories again on the next frame.
+    cache: HashMap<(String, u16), Option<Raster>>,
+    /// Fallback tiles, which depend on the accent colour and the initial.
+    placeholders: HashMap<(String, u16, u32), Raster>,
     roots: Vec<PathBuf>,
 }
 
@@ -98,6 +102,7 @@ impl IconCache {
 
         Self {
             cache: HashMap::new(),
+            placeholders: HashMap::new(),
             roots,
         }
     }
@@ -123,17 +128,47 @@ impl IconCache {
 
         let key = (name.to_string(), size);
         if let Some(cached) = self.cache.get(&key) {
-            return Some(cached.clone());
+            return cached.clone();
         }
 
-        let raster = self.load_themed(name, size)?;
+        let raster = self.load_themed(name, size);
 
         if self.cache.len() > 256 {
             self.cache.clear();
         }
         self.cache.insert(key, raster.clone());
 
-        Some(raster)
+        raster
+    }
+
+    /// The fallback tile for an entry with no icon, cached per initial, size
+    /// and accent.
+    ///
+    /// A launcher or dock row without an icon used to rasterise a superellipse
+    /// and a glyph on every frame, which is the most expensive thing on the row
+    /// and the most repeated.
+    pub fn placeholder(
+        &mut self,
+        size: u16,
+        accent: Rgba,
+        text: &TextEngine,
+        initial: &str,
+    ) -> Raster {
+        let colour = u32::from(accent.r) << 24
+            | u32::from(accent.g) << 16
+            | u32::from(accent.b) << 8
+            | u32::from(accent.a);
+        let key = (initial.to_string(), size, colour);
+        if let Some(cached) = self.placeholders.get(&key) {
+            return cached.clone();
+        }
+
+        let raster = placeholder(size, accent, text, initial);
+        if self.placeholders.len() > 256 {
+            self.placeholders.clear();
+        }
+        self.placeholders.insert(key, raster.clone());
+        raster
     }
 
     fn load_themed(&mut self, name: &str, size: u16) -> Option<Raster> {
@@ -211,7 +246,7 @@ impl IconCache {
 
         let key = (format!("#window{window}"), size);
         if let Some(cached) = self.cache.get(&key) {
-            return Some(cached.clone());
+            return cached.clone();
         }
 
         let reply = x11
@@ -235,7 +270,7 @@ impl IconCache {
         if self.cache.len() > 256 {
             self.cache.clear();
         }
-        self.cache.insert(key, raster.clone());
+        self.cache.insert(key, Some(raster.clone()));
 
         Some(raster)
     }

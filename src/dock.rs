@@ -27,7 +27,7 @@ use x11rb::protocol::xproto::{
 use crate::client::{Client, Kind};
 use crate::config::{Dock as DockConfig, DockEntry, DockPosition};
 use crate::decor::blit;
-use crate::icons::{IconCache, placeholder};
+use crate::icons::IconCache;
 use crate::text::TextEngine;
 use crate::theme::{Raster, Rgba};
 use crate::wm::Wm;
@@ -394,9 +394,13 @@ impl Dock {
         let mut out = Vec::with_capacity(self.items.len());
         for index in 0..self.items.len() {
             let item = self.items[index].clone();
-            let raster = self
-                .item_icon(x11, &item, size)
-                .unwrap_or_else(|| placeholder(size, accent, text, &first_letter(&item.title)));
+            let raster = match self.item_icon(x11, &item, size) {
+                Some(raster) => raster,
+                None => {
+                    let initial = first_letter(&item.title);
+                    self.icons.placeholder(size, accent, text, &initial)
+                }
+            };
             out.push((format!("dock-{index}"), raster));
         }
         out
@@ -690,12 +694,14 @@ impl Dock {
         for index in 0..self.items.len() {
             let item = self.items[index].clone();
 
-            let raster = self
-                .item_icon(&wm.x11, &item, self.icon_px)
-                .unwrap_or_else(|| {
+            let raster = match self.item_icon(&wm.x11, &item, self.icon_px) {
+                Some(raster) => raster,
+                None => {
                     let initial = first_letter(&item.title);
-                    placeholder(self.icon_px, wm.theme.accent, &wm.text, &initial)
-                });
+                    self.icons
+                        .placeholder(self.icon_px, wm.theme.accent, &wm.text, &initial)
+                }
+            };
 
             let (left, top) = if vertical {
                 (fixed, cursor)
@@ -802,8 +808,15 @@ impl Dock {
     }
 
     /// Repaint while the pulse is running, and once more to clear it.
-    pub fn tick(&mut self, wm: &mut Wm) -> Result<()> {
+    ///
+    /// `frame_due` is false when the loop is redrawing faster than the display;
+    /// a pulse then keeps its remaining frames for the next one instead of
+    /// uploading the whole dock again for every event that arrives.
+    pub fn tick(&mut self, wm: &mut Wm, frame_due: bool) -> Result<()> {
         if self.animation_active() {
+            if !frame_due {
+                return Ok(());
+            }
             return self.paint(wm);
         }
         if self.click_flash.take().is_some() {
