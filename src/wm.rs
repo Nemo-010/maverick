@@ -147,6 +147,9 @@ pub struct Wm {
     /// When the last animation frame was drawn, so a burst of events cannot
     /// redraw faster than the display.
     last_animation_frame: Instant,
+    /// How many animations were running on the previous pass. An animation that
+    /// starts or ends draws immediately instead of waiting for the deadline.
+    last_animation_count: usize,
     /// Root background, per output and workspace.
     wallpaper: crate::wallpaper::WallpaperState,
     caffeine: crate::caffeine::Caffeine,
@@ -380,6 +383,7 @@ impl Wm {
             decor_hover: None,
             decor_activity: Instant::now(),
             last_animation_frame: Instant::now(),
+            last_animation_count: 0,
             wallpaper: crate::wallpaper::WallpaperState::default(),
             caffeine: crate::caffeine::Caffeine::default(),
             arrange_pending: false,
@@ -583,7 +587,13 @@ impl Wm {
                 || !self.window_pulses.is_empty()
                 || !self.ghosts.is_empty();
             let animating = bar_animating || decor_animating;
-            let frame_due = self.last_animation_frame.elapsed() >= FRAME_INTERVAL;
+            let animation_count = self.ghosts.len()
+                + self.window_pulses.len()
+                + usize::from(self.decor_flash.is_some());
+            let animation_started = animation_count != self.last_animation_count;
+            self.last_animation_count = animation_count;
+            let frame_due =
+                animation_started || self.last_animation_frame.elapsed() >= FRAME_INTERVAL;
             if animating && frame_due {
                 self.last_animation_frame = Instant::now();
             }
