@@ -130,6 +130,22 @@ render "$base
 [theme.metrics]
 icon_radius = 0.5
 " "$WORK/icon.png"
+# A square asset in a wide box is the case `fit` exists for: stretched it
+# becomes an ellipse, contained it stays a circle inside a transparent pill.
+printf '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><circle cx="16" cy="16" r="15" fill="#ffffff" fill-opacity="0.9"/></svg>' \
+    >"$WORK/config/maverick/themes/maverick/hover.svg"
+render "$base
+
+[theme.paint]
+hover = { asset = \"hover\", fit = \"stretch\" }
+" "$WORK/fit-stretch.png"
+render "$base
+
+[theme.paint]
+hover = { asset = \"hover\", fit = \"contain\" }
+" "$WORK/fit-contain.png"
+rm -f "$WORK/config/maverick/themes/maverick/hover.svg"
+render "$base" "$WORK/back.png"
 
 compare() {
     a=$1; b=$2; label=$3
@@ -156,3 +172,4 @@ compare "$WORK/a-launcher.png" "$WORK/radius-launcher-launcher.png" "launcher co
 compare "$WORK/a.png" "$WORK/radius-bar.png" "bar corner radius"
 compare "$WORK/a-window.png" "$WORK/radius-frame-window.png" "frame corner radius"
 compare "$WORK/a-launcher.png" "$WORK/icon-launcher.png" "icon rounding (launcher rows)"
+compare "$WORK/fit-stretch.png" "$WORK/fit-contain.png" "artwork fit (stretch vs contain)"

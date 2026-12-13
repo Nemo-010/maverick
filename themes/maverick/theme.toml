@@ -255,6 +255,13 @@ width_to = 3.0
 # element's own box — so the same SVG works for a 20 px pill and a 4K bar. This
 # theme ships artwork for the surfaces that have an SVG beside this file, and
 # those are its defaults; everything else falls back to its colour.
+#
+# `fit` decides how that artwork fills the box: `stretch` (the default, and what
+# a background band needs) scales each axis independently, `contain` keeps the
+# artwork's own aspect ratio and centres it. Use `contain` for anything that must
+# never be distorted:
+#
+#   start = { asset = "start", fit = "contain" }
 [paint]
 # bar = { asset = "bar" }
 # menu = { asset = "menu" }

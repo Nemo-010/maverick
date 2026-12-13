@@ -337,6 +337,58 @@ impl Rgba {
     }
 }
 
+/// How an SVG asset fills the box it is drawn into.
+///
+/// This is the one thing about artwork a theme cannot express by drawing it
+/// correctly, so it is a setting rather than an assumption:
+///
+/// * [`Fit::Stretch`] — fill the box exactly, scaling x and y independently.
+///   Correct for artwork that is *meant* to stretch, which is why it is the
+///   default: a background gradient designed as 8x32 has to become 1920x32.
+///   Wrong for a logo or an icon, which becomes distorted.
+/// * [`Fit::Contain`] — scale both axes by the same factor so the artwork fits
+///   inside the box, centred. Nothing is ever distorted or cropped; the
+///   leftover space is transparent.
+///
+/// A square asset in a square box looks the same either way, so a theme only
+/// has to think about this when the box is not square.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fit {
+    /// Fill the box, scaling each axis independently. The default.
+    #[default]
+    Stretch,
+    /// Scale uniformly to fit inside the box, centred. Never distorts, never
+    /// crops.
+    Contain,
+}
+
+impl Fit {
+    /// The source rectangle and destination offset for an asset of `source`
+    /// drawn into `width` x `height`.
+    ///
+    /// Returns the uniform scale and the destination origin, so the caller can
+    /// build one transform: `Stretch` scales x and y independently from the
+    /// origin, `Contain` scales both by the smaller factor and centres the
+    /// result.
+    fn placement(self, source: (f32, f32), width: f32, height: f32) -> (f32, f32, f32, f32) {
+        let (sw, sh) = source;
+        match self {
+            Fit::Stretch => (width / sw, height / sh, 0.0, 0.0),
+            Fit::Contain => {
+                let scale = (width / sw).min(height / sh);
+                let drawn = (sw * scale, sh * scale);
+                (
+                    scale,
+                    scale,
+                    (width - drawn.0) / 2.0,
+                    (height - drawn.1) / 2.0,
+                )
+            }
+        }
+    }
+}
+
 /// What paints a themed surface: a flat colour, a gradient, or an SVG asset.
 ///
 /// Every element that is not text accepts all three, because they answer
@@ -356,11 +408,11 @@ pub enum Paint {
     },
     /// An SVG in the theme directory, rasterised to the element's own box.
     /// A theme without that file gets the surface's fallback colour.
-    Asset(String),
+    Asset(String, Fit),
     /// The surface's artwork if the theme ships it, else the vector shape this
     /// WM draws for it in code. This is what the full-surface backgrounds use,
     /// so a theme with no assets still looks like the built-in one.
-    Builtin(String),
+    Builtin(String, Fit),
 }
 
 impl Paint {
@@ -370,7 +422,7 @@ impl Paint {
         match self {
             Paint::Colour(colour) => *colour,
             Paint::Gradient { from, .. } => *from,
-            Paint::Asset(_) | Paint::Builtin(_) => fallback,
+            Paint::Asset(..) | Paint::Builtin(..) => fallback,
         }
     }
 }
@@ -403,6 +455,9 @@ pub struct PaintTable {
     pub angle: Option<f32>,
     /// An SVG file in the theme directory, without the extension.
     pub asset: Option<String>,
+    /// How that artwork fills the element's box: `stretch` (the default) or
+    /// `contain`, which never distorts or crops.
+    pub fit: Option<Fit>,
 }
 
 impl Paint {
@@ -417,7 +472,7 @@ impl Paint {
             PaintSpec::Colour(text) => Ok(Paint::Colour(Rgba::parse(text)?)),
             PaintSpec::Table(table) => {
                 if let Some(asset) = table.asset.as_ref().filter(|asset| !asset.is_empty()) {
-                    return Ok(Paint::Asset(asset.clone()));
+                    return Ok(Paint::Asset(asset.clone(), table.fit.unwrap_or_default()));
                 }
                 let from = table
                     .from
@@ -1008,7 +1063,9 @@ impl Theme {
         let shader = |user: Option<&PaintSpec>, fallback: Rgba, asset: &str| -> Result<Paint> {
             match user {
                 Some(spec) => Paint::resolve(Some(spec), fallback),
-                None if self.has_asset(asset) => Ok(Paint::Asset(asset.to_string())),
+                None if self.has_asset(asset) => {
+                    Ok(Paint::Asset(asset.to_string(), Fit::default()))
+                }
                 None => Ok(Paint::Colour(fallback)),
             }
         };
@@ -1018,7 +1075,7 @@ impl Theme {
                 Some(spec) => Paint::resolve(Some(spec), self.bar_background),
                 // A full-surface background keeps its built-in vector shape
                 // when the theme ships no artwork for it.
-                None => Ok(Paint::Builtin(name.to_string())),
+                None => Ok(Paint::Builtin(name.to_string(), Fit::default())),
             }
         };
 
@@ -1055,6 +1112,116 @@ impl Theme {
             pin: shader(config.pin.as_ref(), self.pin_accent, "pin")?,
         };
         Ok(())
+    }
+
+    /// An asset scaled by `fit` into a `width` x `height` raster.
+    ///
+    /// `Stretch` is the plain [`Theme::asset`] path. `Contain` rasterises the
+    /// artwork at its own aspect ratio and centres it on a transparent raster,
+    /// so a square logo drawn into a wide hover pill stays square instead of
+    /// becoming an ellipse.
+    pub fn fitted_asset(
+        &self,
+        name: &str,
+        fit: Fit,
+        width: u16,
+        height: u16,
+    ) -> Option<std::rc::Rc<Raster>> {
+        if fit == Fit::Stretch {
+            return self.asset(name, width, height);
+        }
+        let dir = self.dir.as_ref()?;
+        let source = self.svg_size(name)?;
+        let (sx, sy, dx, dy) = fit.placement(source, f32::from(width), f32::from(height));
+        // The drawn extent in device pixels; the artwork is rasterised at that
+        // size and then blitted at the offset.
+        let drawn_w = (source.0 * sx).round().max(1.0) as u16;
+        let drawn_h = (source.1 * sy).round().max(1.0) as u16;
+        let dir_key = dir.display().to_string();
+        let key = (
+            format!("{name}@{dir_key}#contain({drawn_w}x{drawn_h})"),
+            width,
+            height,
+        );
+        if let Some(cached) = self.shared.borrow().get(&key) {
+            return Some(cached.clone());
+        }
+
+        let inner = self.asset(name, drawn_w, drawn_h)?;
+        let mut canvas = Raster::new(width, height);
+        blit_raster(
+            &mut canvas,
+            &inner,
+            dx.round() as i32,
+            dy.round() as i32,
+            1.0,
+        );
+        let canvas = std::rc::Rc::new(canvas);
+        self.shared.borrow_mut().insert(key.clone(), canvas.clone());
+        let mut order = self.shared_order.borrow_mut();
+        order.push_back(key);
+        while order.len() > THEME_CACHE_LIMIT {
+            if let Some(oldest) = order.pop_front() {
+                self.shared.borrow_mut().remove(&oldest);
+            }
+        }
+        drop(order);
+        Some(canvas)
+    }
+
+    /// The device size an SVG declares, in its own units.
+    fn svg_size(&self, name: &str) -> Option<(f32, f32)> {
+        let dir = self.dir.as_ref()?;
+        let bytes = std::fs::read(dir.join(format!("{name}.svg"))).ok()?;
+        let text = std::str::from_utf8(&bytes).ok()?;
+        let text = self.expand_tokens(text);
+        let options = resvg::usvg::Options {
+            style_sheet: Some(self.stylesheet()),
+            ..Default::default()
+        };
+        let tree = resvg::usvg::Tree::from_str(&text, &options).ok()?;
+        let size = tree.size();
+        (size.width() > 0.0 && size.height() > 0.0).then(|| (size.width(), size.height()))
+    }
+
+    /// [`Theme::asset_or_shape`] scaled by `fit`.
+    pub fn fitted_asset_or_shape(
+        &self,
+        name: &str,
+        fit: Fit,
+        width: u16,
+        height: u16,
+    ) -> Option<std::rc::Rc<Raster>> {
+        if fit == Fit::Stretch {
+            return self.asset_or_shape(name, width, height);
+        }
+        if self.has_asset(name) {
+            return self.fitted_asset(name, fit, width, height);
+        }
+        // No artwork: the built-in shape is drawn to the box, which is what it
+        // is for.
+        self.asset_or_shape(name, width, height)
+    }
+
+    /// An owned raster of an asset, scaled by `fit`.
+    ///
+    /// Falls back to the surface's built-in vector shape when the theme ships
+    /// no artwork, exactly like [`Theme::image`]: the shape is drawn to fill
+    /// the box, which is what it is for.
+    pub fn fitted_image(
+        &mut self,
+        name: &str,
+        fit: Fit,
+        width: u16,
+        height: u16,
+    ) -> Option<Raster> {
+        match fit {
+            Fit::Stretch => self.image(name, width, height),
+            Fit::Contain if self.has_asset(name) => self
+                .fitted_asset(name, fit, width, height)
+                .map(|raster| (*raster).clone()),
+            Fit::Contain => self.image(name, width, height),
+        }
     }
 
     /// Rasterise a theme SVG at exactly `width` x `height`, shared.
@@ -1105,14 +1272,16 @@ impl Theme {
     /// canvas.
     pub fn surface(&mut self, paint: &Paint, width: u16, height: u16, fallback: Rgba) -> Raster {
         match paint {
-            Paint::Asset(name) | Paint::Builtin(name) => match self.image(name, width, height) {
-                Some(raster) => raster,
-                None => {
-                    let mut raster = Raster::new(width, height);
-                    fill_rect_opacity(&mut raster, 0, 0, width, height, fallback, 1.0);
-                    raster
+            Paint::Asset(name, fit) | Paint::Builtin(name, fit) => {
+                match self.fitted_image(name, *fit, width, height) {
+                    Some(raster) => raster,
+                    None => {
+                        let mut raster = Raster::new(width, height);
+                        fill_rect_opacity(&mut raster, 0, 0, width, height, fallback, 1.0);
+                        raster
+                    }
                 }
-            },
+            }
             other => {
                 let mut raster = Raster::new(width, height);
                 self.paint_rect(
@@ -1231,7 +1400,7 @@ impl Theme {
             Paint::Gradient { from, to, angle } => {
                 paint_linear_gradient(canvas, x, y, width, height, *from, *to, *angle, opacity);
             }
-            Paint::Asset(name) => match self.asset(name, w, h) {
+            Paint::Asset(name, fit) => match self.fitted_asset(name, *fit, w, h) {
                 Some(raster) => blit_raster(canvas, &raster, x as i32, y as i32, opacity),
                 // The theme names artwork it does not ship: the element still
                 // needs a fill, so it gets its palette colour.
@@ -1245,7 +1414,7 @@ impl Theme {
                     opacity,
                 ),
             },
-            Paint::Builtin(name) => match self.asset_or_shape(name, w, h) {
+            Paint::Builtin(name, fit) => match self.fitted_asset_or_shape(name, *fit, w, h) {
                 Some(raster) => blit_raster(canvas, &raster, x as i32, y as i32, opacity),
                 None => fill_rect_opacity(canvas, x as i32, y as i32, w, h, fallback, opacity),
             },
@@ -1272,7 +1441,7 @@ impl Theme {
             return;
         }
         match paint {
-            Paint::Asset(_) | Paint::Builtin(_) => {
+            Paint::Asset(..) | Paint::Builtin(..) => {
                 self.paint_rect(canvas, x, y, width, height, paint, fallback, opacity)
             }
             Paint::Colour(colour) => {
@@ -2791,7 +2960,15 @@ mod paint_tests {
         let spec: PaintSpec = toml::from_str("asset = \"hover\"").expect("an asset spec");
         assert_eq!(
             Paint::resolve(Some(&spec), rgba("#000000")).expect("resolves"),
-            Paint::Asset("hover".into())
+            Paint::Asset("hover".into(), Fit::Stretch),
+            "artwork stretches unless the theme says otherwise"
+        );
+
+        let spec: PaintSpec =
+            toml::from_str("asset = \"start\"\nfit = \"contain\"").expect("a fitted asset");
+        assert_eq!(
+            Paint::resolve(Some(&spec), rgba("#000000")).expect("resolves"),
+            Paint::Asset("start".into(), Fit::Contain)
         );
     }
 
@@ -2974,6 +3151,113 @@ mod icon_rounding_tests {
         let first = theme.icon_mask(24, 24).expect("a mask");
         let second = theme.icon_mask(24, 24).expect("the same mask");
         assert!(std::rc::Rc::ptr_eq(&first, &second), "built once per size");
+    }
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::*;
+
+    fn theme() -> Theme {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../themes/maverick");
+        let config = ThemeConfig {
+            name: dir.display().to_string(),
+            ..ThemeConfig::default()
+        };
+        Theme::load(&config, 12, true).expect("the shipped theme loads")
+    }
+
+    /// Extent of the non-transparent pixels, as `(left, top, right, bottom)`.
+    fn bounds(raster: &Raster) -> Option<(u32, u32, u32, u32)> {
+        let (mut left, mut top, mut right, mut bottom) = (u32::MAX, u32::MAX, 0, 0);
+        let mut found = false;
+        for (index, pixel) in raster.data.chunks_exact(4).enumerate() {
+            if pixel[3] == 0 {
+                continue;
+            }
+            found = true;
+            let x = (index as u32) % u32::from(raster.width);
+            let y = (index as u32) / u32::from(raster.width);
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x);
+            bottom = bottom.max(y);
+        }
+        found.then_some((left, top, right, bottom))
+    }
+
+    #[test]
+    fn stretch_fills_the_box_and_distorts_a_square_asset() {
+        // `start.svg` is square artwork with a one-unit margin. Stretched into a
+        // 4:1 box it keeps that margin as a fraction, so the drawn extent is
+        // 4:1 too — that is the distortion.
+        let theme = theme();
+        let stretched = theme
+            .fitted_asset("start", Fit::Stretch, 80, 20)
+            .expect("stretches");
+        let (left, top, right, bottom) = bounds(&stretched).expect("has pixels");
+        let (drawn_w, drawn_h) = (right - left + 1, bottom - top + 1);
+        assert!(
+            drawn_w >= 3 * drawn_h,
+            "a square asset stretched into 4:1 comes out wide: {drawn_w}x{drawn_h}"
+        );
+        assert!(
+            left <= 4 && right >= 75,
+            "it reaches the box edges: {left}..{right}"
+        );
+    }
+
+    #[test]
+    fn contain_keeps_the_asset_square_and_never_crops() {
+        let theme = theme();
+        let contained = theme
+            .fitted_asset("start", Fit::Contain, 80, 20)
+            .expect("contains");
+
+        let (left, top, right, bottom) = bounds(&contained).expect("has pixels");
+        let drawn_w = right - left + 1;
+        let drawn_h = bottom - top + 1;
+        assert!(
+            drawn_w.abs_diff(drawn_h) <= 2,
+            "a square asset stays square: {drawn_w}x{drawn_h}"
+        );
+        assert!(
+            drawn_w <= 80 && drawn_h <= 20,
+            "the artwork never exceeds its box"
+        );
+        // Centred horizontally, and using the full height of the short axis.
+        let centre = (u32::from(contained.width)) / 2;
+        assert!(
+            (left + drawn_w / 2).abs_diff(centre) <= 2,
+            "centred: {:?}",
+            (left, drawn_w, centre)
+        );
+        assert!(drawn_h >= 16, "fills the height it can use: {drawn_h}");
+    }
+
+    #[test]
+    fn contain_in_a_box_of_the_same_ratio_matches_stretch() {
+        // Square in, square out: the two modes agree, so a theme that sets
+        // `contain` on square artwork changes nothing.
+        let theme = theme();
+        let stretched = theme
+            .fitted_asset("start", Fit::Stretch, 32, 32)
+            .expect("stretches");
+        let contained = theme
+            .fitted_asset("start", Fit::Contain, 32, 32)
+            .expect("contains");
+        assert_eq!(stretched.data, contained.data);
+    }
+
+    #[test]
+    fn a_contained_asset_has_no_pixels_outside_it() {
+        let theme = theme();
+        let contained = theme
+            .fitted_asset("start", Fit::Contain, 80, 20)
+            .expect("contains");
+        // The left and right of a letterboxed box are transparent, not black.
+        let mid = (u32::from(contained.height) / 2) * u32::from(contained.width) * 4;
+        assert_eq!(contained.data[mid as usize + 3], 0, "letterbox is clear");
     }
 }
 

@@ -12,7 +12,6 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use anyhow::Result;
-use resvg::tiny_skia;
 use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt as _, Window};
 
 use crate::client::{BaseKey, DecorCache, EdgeKey};
@@ -876,36 +875,27 @@ fn paint_button_hover(
     size: i32,
     scale: f64,
 ) {
-    if theme.has_asset("hover")
-        && let Some(image) = theme.image_ref("hover", size as u16, size as u16)
-    {
-        blit(canvas, image, x, y, 1.0);
-        return;
-    }
-
-    let roundness = theme.roundness();
-    let Some(path) = crate::theme::squircle_rect(
-        x as f32 + scale as f32,
-        y as f32 + scale as f32,
-        (size as f32 - 2.0 * scale as f32).max(1.0),
-        (size as f32 - 2.0 * scale as f32).max(1.0),
-        roundness,
-    ) else {
-        return;
-    };
-    let Some(mut pixmap) = canvas.pixmap() else {
-        return;
-    };
-    let mut paint = tiny_skia::Paint::default();
-    paint.set_color(theme.hover_background.to_tiny());
-    paint.anti_alias = true;
-    pixmap.fill_path(
-        &path,
-        &paint,
-        tiny_skia::FillRule::Winding,
-        tiny_skia::Transform::identity(),
-        None,
+    // The same `hover` paint the bar and the dock use. A theme that paints it
+    // with an asset gets that asset here too, and one that gives it a gradient
+    // gets a gradient.
+    let paint = theme.paints.hover.clone();
+    let fallback = theme.hover_background;
+    let inset = scale as f32;
+    let bounds = (
+        x as f32 + inset,
+        y as f32 + inset,
+        (size as f32 - 2.0 * inset).max(1.0),
+        (size as f32 - 2.0 * inset).max(1.0),
     );
+    let roundness = theme.roundness();
+    let Some(path) = crate::theme::squircle_rect(bounds.0, bounds.1, bounds.2, bounds.3, roundness)
+    else {
+        theme.paint_rect(
+            canvas, bounds.0, bounds.1, bounds.2, bounds.3, &paint, fallback, 1.0,
+        );
+        return;
+    };
+    theme.paint_path(canvas, bounds, &path, &paint, fallback, 1.0);
 }
 
 fn ellipsize(text: &TextEngine, value: &str, px: f32, available: f32) -> String {

@@ -97,6 +97,9 @@ name = "maverick"
 # [theme.paint]
 # hover = { from = "#4c9aff", to = "#2a6fd0", angle = 90.0 }
 # placeholder = { asset = "placeholder" }
+# `fit` keeps a square asset square inside a wide box: "stretch" (the default)
+# scales each axis independently, "contain" scales uniformly and centres.
+# start = { asset = "start", fit = "contain" }
 
 # Corner shape: one curve for the whole desktop, plus a radius per surface.
 # `roundness` is the superellipse exponent: 2.0 is an ellipse, 2.65 the Meego

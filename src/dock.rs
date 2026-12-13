@@ -681,23 +681,33 @@ impl Dock {
         if let Some(index) = self.hover
             && let Some((hx, hy, hw, hh)) = self.hover_rect(index)
         {
-            if let Some(image) = wm
-                .theme
-                .has_asset("hover")
-                .then(|| wm.theme.image("hover", hw, hh))
-                .flatten()
-            {
-                blit(&mut canvas, &image, hx, hy, 1.0);
-            } else {
-                fill_squircle(
+            // The same `hover` paint every other pill uses: a colour, a gradient
+            // or an asset, so a theme cannot be honoured on the bar and ignored
+            // on the dock.
+            let paint = wm.theme.paints.hover.clone();
+            let fallback = wm.theme.hover_background;
+            let bounds = (hx as f32, hy as f32, f32::from(hw), f32::from(hh));
+            match crate::theme::squircle_rect(
+                bounds.0,
+                bounds.1,
+                bounds.2,
+                bounds.3,
+                wm.theme.roundness(),
+            ) {
+                Some(path) => {
+                    wm.theme
+                        .paint_path(&mut canvas, bounds, &path, &paint, fallback, 1.0)
+                }
+                None => wm.theme.paint_rect(
                     &mut canvas,
-                    &wm.theme,
-                    hx,
-                    hy,
-                    hw,
-                    hh,
-                    wm.theme.hover_background,
-                );
+                    bounds.0,
+                    bounds.1,
+                    bounds.2,
+                    bounds.3,
+                    &paint,
+                    fallback,
+                    1.0,
+                ),
             }
         }
 
@@ -1008,44 +1018,6 @@ fn draw_plus(
         length,
         f32::from(stroke) / 2.0,
         colour,
-    );
-}
-
-fn fill_squircle(
-    canvas: &mut Raster,
-    theme: &crate::theme::Theme,
-    x: i32,
-    y: i32,
-    width: u16,
-    height: u16,
-    colour: Rgba,
-) {
-    if width == 0 || height == 0 {
-        return;
-    }
-    let Some(path) = crate::theme::squircle_rect(
-        x as f32,
-        y as f32,
-        f32::from(width),
-        f32::from(height),
-        theme.roundness(),
-    ) else {
-        return;
-    };
-    let Some(mut pixmap) = canvas.pixmap() else {
-        return;
-    };
-    let mut paint = tiny_skia::Paint::default();
-    paint.set_color(tiny_skia::Color::from_rgba8(
-        colour.r, colour.g, colour.b, colour.a,
-    ));
-    paint.anti_alias = true;
-    pixmap.fill_path(
-        &path,
-        &paint,
-        tiny_skia::FillRule::Winding,
-        tiny_skia::Transform::identity(),
-        None,
     );
 }
 

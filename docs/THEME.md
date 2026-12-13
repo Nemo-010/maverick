@@ -27,10 +27,66 @@ hover = { asset = "hover" }                            # an SVG in the theme dir
 ```
 
 An asset is rasterised to the element's own box — the hover pill's item
-rectangle, the title button's cell, the placeholder's icon square — so a theme
-ships one SVG and it is correct at 20 px and at 4K. Rasterised assets are cached
-by `(asset, width, height)` and shared through `Rc`, so a repeated element costs
-one bitmap, not one per frame.
+rectangle, the title button's cell, the placeholder's icon square. Rasterised
+assets are cached by `(asset, width, height)` and shared through `Rc`, so a
+repeated element costs one bitmap, not one per frame.
+
+### How an asset fills its box, and what size to draw it at
+
+There is no fixed pixel size to design for: an asset is drawn at whatever box
+the element has, so it has to be **resolution-independent** (vector, no bitmap
+traces) and its **`viewBox` aspect ratio has to suit the box**.
+
+For a box whose shape is fixed — every icon, glyph and button — design square
+artwork in a square `viewBox` and it fits at any size. For a box whose shape
+varies with the layout, design artwork that is *meant* to stretch: the shipped
+`bar.svg`, `menu.svg` and `title.svg` are 8x32 gradients that become 1920x32 on
+screen, which is the point of a vector background.
+
+When the artwork must not stretch, say so. `fit = "contain"` scales both axes by
+the same factor so the artwork fits inside the box, centred, with transparent
+letterboxing — nothing is ever distorted and nothing is cropped:
+
+```toml
+start = { asset = "start", fit = "contain" }
+hover = { asset = "hover", fit = "contain" }
+```
+
+`fit = "stretch"` is the default and is what backgrounds rely on. Both are
+checked: `tests/theming-check.sh` renders a square asset in a wide pill with each
+and reports the difference, and unit tests assert that `contain` keeps a square
+asset square, centres it, letterboxes with transparent pixels and never crops,
+while `stretch` reaches the box edges.
+
+| Asset | Box it is drawn into | Shape | What to draw |
+|---|---|---|---|
+| `bar` | the whole bar: output width × `[bar] height` | stretches | a horizontal band; 8x32 is what the shipped theme uses |
+| `menu` | the launcher, a cascade level, the calendar or the picker | stretches | a panel with its corner radius already in the artwork, or flat fill |
+| `title` | one window's title strip: frame width × `[decorations] title_height` | stretches | a horizontal band |
+| `hover` | one item's pill: item width × item height, and a square cell for a title button | stretches | a pill or squircle; use `fit = "contain"` for a round highlight that must stay round |
+| `selection` | a cascade row, as wide as the level | stretches | the same advice as `hover` |
+| `placeholder` | a square icon box | square | a tile; its own corner is the tile's shape |
+| `today` | one calendar cell | near-square | a squircle or pill |
+| `indicator`, `indicator-inactive` | a small square dot | square | a dot |
+| `scrollbar-track`, `scrollbar-thumb` | a narrow vertical bar | stretches | a strip |
+| `button` | a square title-button cell | square | a glyph; the shipped theme draws these in code, so this is only for a theme that ships its own |
+| `start` | a square logo box, `[metrics.bar] glyph × start_scale` | square | a logo |
+| `pin` | a square title-button cell | square | a glyph |
+| `button-close`, `button-maximize`, `button-minimize`, `button-pin` | a square title-button cell, `title_height - 2 × side` | square | a glyph, drawn in `bar_foreground` |
+| `status-wifi`, `status-bluetooth`, `status-ethernet`, `status-volume`, `status-volume-muted`, `status-caffeine` | a square glyph box, `[metrics.bar] glyph` | square | a symbolic glyph |
+
+In device pixels, so a theme never needs to know a resolution — only a shape:
+symbolic glyphs and tray icons at `[metrics.bar] glyph × scale`, the start logo
+at `glyph × start_scale × scale`, title-bar buttons and their hover at
+`[decorations] title_height − 2 × side`, launcher row icons at
+`[metrics.launcher] icon_size × scale`, dock icons at `[dock] icon_size × scale`,
+and `hover`, `selection`, `today` and the indicator dots at the box they belong
+to. Every one of those is then multiplied by the output's scale, so the same
+theme is correct at 1x and at 2x.
+
+A `fit` of `contain` applies to whatever box the element has, so it is the safe
+answer for any artwork whose shape matters: it never distorts and never crops,
+and the space it does not use is transparent rather than filled.
 
 Text is colour only: a gradient inside glyphs would need per-glyph clipping and
 would fight the damage-tracked upload path. Text colours are therefore palette
