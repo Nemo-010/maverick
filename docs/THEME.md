@@ -142,6 +142,7 @@ entries, not paints.
 | `button` | title-bar button glyphs when the theme ships no SVG for them | `bar_foreground` |
 | `start` | the start button's logo | `asset = "start"` |
 | `pin` | the always-on-top indicator | `pin_accent` |
+| `slider_fill`, `slider_track`, `slider_knob` | the filled part, the empty part and the knob of a slider in a control panel | accent, `bar_foreground` at low alpha, `bar_foreground` |
 
 A full-surface background (`bar`, `menu`, `title`) keeps its built-in vector
 shape when the theme ships no artwork, which is why the shipped theme and the
@@ -164,6 +165,7 @@ used, exactly like `[bar] height` and `[decorations] title_height`.
 | `metrics.frame` | fallback radius, title font scale and floor, title inset, pin underline, button glyph proportions, rim width, pulse thickness/inset/fade/widths, button opacities, corner arc margin |
 | `metrics.placeholder` | initial letter scale |
 | `metrics.thumbnail` | window preview size, title row, padding, font |
+| `metrics.panel` | the volume and network panels: width, header and row heights, fonts, value column, slider track height and knob radius, row inset, slider opacities |
 
 `[bar] font`, `font_size`, `height` and `margin` and the `[decorations]` sizes
 are configuration rather than theme, because they describe the layout the user
