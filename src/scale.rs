@@ -86,6 +86,45 @@ struct Monitor {
     name: String,
     bounds: Rect,
     dpi: Option<f32>,
+    /// Current mode's vertical refresh, when the server reports a usable mode.
+    refresh_hz: Option<f32>,
+}
+
+/// Vertical refresh of a RandR mode, or `None` for a mode without timings.
+fn mode_refresh_hz(dot_clock: u32, htotal: u16, vtotal: u16) -> Option<f32> {
+    if dot_clock == 0 || htotal == 0 || vtotal == 0 {
+        return None;
+    }
+    let hz = f64::from(dot_clock) / (f64::from(htotal) * f64::from(vtotal));
+    (20.0..=500.0).contains(&hz).then_some(hz as f32)
+}
+
+/// Refresh of the mode currently driving `output`.
+fn output_refresh(
+    connection: &RustConnection,
+    resources: Option<&randr::GetScreenResourcesCurrentReply>,
+    output: randr::Output,
+    timestamp: u32,
+) -> Option<f32> {
+    let resources = resources?;
+    let info = connection
+        .randr_get_output_info(output, timestamp)
+        .ok()?
+        .reply()
+        .ok()?;
+    if info.crtc == 0 {
+        return None;
+    }
+    let crtc = connection
+        .randr_get_crtc_info(info.crtc, timestamp)
+        .ok()?
+        .reply()
+        .ok()?;
+    if crtc.mode == 0 {
+        return None;
+    }
+    let mode = resources.modes.iter().find(|mode| mode.id == crtc.mode)?;
+    mode_refresh_hz(mode.dot_clock, mode.htotal, mode.vtotal)
 }
 
 /// Every monitor the server reports, each with the DPI it asks for.
@@ -104,6 +143,12 @@ impl MonitorDpi {
             .and_then(|cookie| cookie.reply().ok())
             .map_or(x11rb::NONE, |reply| reply.atom);
 
+        let resources = connection
+            .randr_get_screen_resources_current(root)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok());
+        let timestamp = resources.as_ref().map_or(0, |reply| reply.config_timestamp);
+
         let monitors: Vec<Monitor> = if atom == x11rb::NONE {
             Vec::new()
         } else {
@@ -114,26 +159,38 @@ impl MonitorDpi {
                 .into_iter()
                 .flat_map(|reply| reply.monitors)
                 .enumerate()
-                .map(|(index, monitor)| Monitor {
-                    name: connection
-                        .get_atom_name(monitor.name)
-                        .ok()
-                        .and_then(|cookie| cookie.reply().ok())
-                        .map(|reply| String::from_utf8_lossy(&reply.name).into_owned())
-                        .filter(|name| !name.is_empty())
-                        .unwrap_or_else(|| format!("monitor{index}")),
-                    bounds: Rect {
-                        x: i32::from(monitor.x),
-                        y: i32::from(monitor.y),
-                        width: i32::from(monitor.width),
-                        height: i32::from(monitor.height),
-                    },
-                    // A monitor may cover several outputs; the first one that
-                    // publishes a DPI speaks for it.
-                    dpi: monitor
-                        .outputs
-                        .into_iter()
-                        .find_map(|output| output_dpi(connection, output, atom)),
+                .map(|(index, monitor)| {
+                    let mut dpi = None;
+                    let mut refresh_hz = None;
+                    for output in monitor.outputs {
+                        if dpi.is_none() {
+                            dpi = output_dpi(connection, output, atom);
+                        }
+                        if refresh_hz.is_none() {
+                            refresh_hz =
+                                output_refresh(connection, resources.as_ref(), output, timestamp);
+                        }
+                        if dpi.is_some() && refresh_hz.is_some() {
+                            break;
+                        }
+                    }
+                    Monitor {
+                        name: connection
+                            .get_atom_name(monitor.name)
+                            .ok()
+                            .and_then(|cookie| cookie.reply().ok())
+                            .map(|reply| String::from_utf8_lossy(&reply.name).into_owned())
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or_else(|| format!("monitor{index}")),
+                        bounds: Rect {
+                            x: i32::from(monitor.x),
+                            y: i32::from(monitor.y),
+                            width: i32::from(monitor.width),
+                            height: i32::from(monitor.height),
+                        },
+                        dpi,
+                        refresh_hz,
+                    }
                 })
                 .collect()
         };
@@ -231,13 +288,15 @@ impl MonitorDpi {
         f64::from(dpi) / f64::from(BASE_DPI)
     }
 
-    /// Monitor rectangles with their names, for output-keyed configuration.
-    pub fn named_monitors(&self) -> impl Iterator<Item = (&str, Rect, f32)> + '_ {
+    /// Monitor rectangles with their names and refresh, for output-keyed
+    /// configuration and frame pacing.
+    pub fn named_monitors(&self) -> impl Iterator<Item = (&str, Rect, f32, Option<f32>)> + '_ {
         self.monitors.iter().map(|monitor| {
             (
                 monitor.name.as_str(),
                 monitor.bounds,
                 monitor.dpi.unwrap_or(self.fallback),
+                monitor.refresh_hz,
             )
         })
     }
@@ -530,6 +589,7 @@ mod tests {
                     name: String::new(),
                     bounds: *bounds,
                     dpi: *dpi,
+                    refresh_hz: None,
                 })
                 .collect(),
             fallback,
@@ -731,5 +791,13 @@ mod tests {
         assert_eq!(MonitorDpi::dpi_to_scale(96.0), 1.0);
         assert_eq!(MonitorDpi::dpi_to_scale(144.0), 1.5);
         assert_eq!(MonitorDpi::dpi_to_scale(192.0), 2.0);
+    }
+    #[test]
+    fn mode_refresh_is_derived_from_mode_timings() {
+        assert_eq!(mode_refresh_hz(148_500_000, 2200, 1125), Some(60.0));
+        assert_eq!(mode_refresh_hz(594_000_000, 4400, 1125), Some(120.0));
+        assert_eq!(mode_refresh_hz(0, 2200, 1125), None);
+        assert_eq!(mode_refresh_hz(148_500_000, 0, 1125), None);
+        assert_eq!(mode_refresh_hz(1_000_000_000, 100, 100), None);
     }
 }

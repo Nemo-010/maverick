@@ -632,6 +632,7 @@ mod tests {
             width: 100,
             height: 100,
             scale: 1.0,
+            refresh_hz: 60.0,
             primary,
         }
     }

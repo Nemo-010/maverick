@@ -94,6 +94,8 @@ struct Ghost {
     height: u16,
     radius: u16,
     kind: GhostKind,
+    /// Output the ring is drawn on, so its frames use that refresh.
+    output: usize,
 }
 
 pub struct Wm {
@@ -142,9 +144,13 @@ pub struct Wm {
     /// Last time a decoration was redrawn. Cached strips are dropped after a
     /// short idle period so a dozen windows do not pin a title raster each.
     decor_activity: Instant,
-    /// When the last animation frame was drawn, so a burst of events cannot
-    /// redraw faster than the display.
-    last_animation_frame: Instant,
+    /// Last animation frame per output. Each monitor is paced by its own
+    /// vertical refresh, so a 60 Hz panel and a 144 Hz panel do not share a
+    /// 60 Hz ceiling.
+    frame_clock: Vec<Instant>,
+    /// `MAVERICK_FRAME_MS` override, for tests and for a display whose mode
+    /// timings are unusable.
+    frame_override: Option<Duration>,
     /// How many animations were running on the previous pass. An animation that
     /// starts or ends draws immediately instead of waiting for the deadline.
     last_animation_count: usize,
@@ -318,10 +324,18 @@ impl Wm {
                     output.width, output.height, output.x, output.y
                 ),
                 scale = output.scale,
+                refresh_hz = output.refresh_hz,
                 primary = output.primary,
                 "output"
             );
         }
+
+        let frame_clock = vec![Instant::now(); outputs.len()];
+        let frame_override = std::env::var("MAVERICK_FRAME_MS")
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|ms| ms.is_finite() && *ms >= 1.0 && *ms <= 1000.0)
+            .map(|ms| Duration::from_secs_f64(ms / 1000.0));
 
         if !composited {
             tracing::info!(
@@ -380,7 +394,8 @@ impl Wm {
             deferred_pulses: Vec::new(),
             decor_hover: None,
             decor_activity: Instant::now(),
-            last_animation_frame: Instant::now(),
+            frame_clock,
+            frame_override,
             last_animation_count: 0,
             wallpaper: crate::wallpaper::WallpaperState::default(),
             caffeine: crate::caffeine::Caffeine::default(),
@@ -534,8 +549,6 @@ impl Wm {
         // not input latency; the old fixed 200 ms sleep added up to 200 ms to
         // every key and pointer event.
         const TICK_MS: libc::c_int = 1000;
-        // One display frame at 60 Hz: the fastest any animation is redrawn.
-        const FRAME_INTERVAL: Duration = Duration::from_micros(16_666);
         let frame_stats = std::env::var_os("MAVERICK_FRAME_STATS").is_some();
         let mut last_stats = Instant::now();
 
@@ -574,34 +587,56 @@ impl Wm {
                 }
             }
 
-            // Every animation is redrawn at most once per display frame. A
-            // redraw uploads pixels, and an upload can wake the loop with the
-            // server's completion event; without this deadline each of those
-            // wakeups drew another frame, which turned a pulse into a loop that
-            // redrew as fast as the server answered.
-            let bar_animating = self.bars.iter().any(Bar::animation_active)
-                || self.docks.iter().any(Dock::animation_active);
+            // Every animation is paced by the refresh of the output it runs
+            // on. A redraw uploads pixels, and an upload can wake the loop with
+            // the server's completion event; without this deadline each of
+            // those wakeups drew another frame, which turned a pulse into a
+            // loop that redrew as fast as the server answered.
             let decor_animating = self.decor_flash.is_some()
                 || !self.window_pulses.is_empty()
                 || !self.ghosts.is_empty();
-            let animating = bar_animating || decor_animating;
             let animation_count = self.ghosts.len()
                 + self.window_pulses.len()
-                + usize::from(self.decor_flash.is_some());
+                + usize::from(self.decor_flash.is_some())
+                + self
+                    .bars
+                    .iter()
+                    .filter(|bar| bar.animation_active())
+                    .count()
+                + self
+                    .docks
+                    .iter()
+                    .filter(|dock| dock.animation_active())
+                    .count();
             let animation_started = animation_count != self.last_animation_count;
             self.last_animation_count = animation_count;
-            let frame_due =
-                animation_started || self.last_animation_frame.elapsed() >= FRAME_INTERVAL;
-            if animating && frame_due {
-                self.last_animation_frame = Instant::now();
+
+            let now = Instant::now();
+            let active_outputs = self.animation_outputs();
+            let mut due = vec![false; self.outputs.len()];
+            for &output in &active_outputs {
+                let interval = self.frame_interval_for_output(output);
+                let elapsed = self
+                    .frame_clock
+                    .get(output)
+                    .map_or(interval, |last| now.duration_since(*last));
+                if animation_started || elapsed >= interval {
+                    due[output] = true;
+                }
+            }
+            for (output, is_due) in due.iter().enumerate() {
+                if *is_due && let Some(last) = self.frame_clock.get_mut(output) {
+                    *last = now;
+                }
             }
 
-            if decor_animating && frame_due {
+            if decor_animating {
                 if let Some((window, _, started)) = self.decor_flash {
-                    if started.elapsed() < self.theme.animations.flash_duration() {
-                        self.redraw_decoration(window);
-                    } else {
+                    let output = self.client_output_index(window).unwrap_or(0);
+                    if started.elapsed() >= self.theme.animations.flash_duration() {
                         self.decor_flash = None;
+                        self.redraw_decoration(window);
+                    } else if due.get(output).copied().unwrap_or(true) {
                         self.redraw_decoration(window);
                     }
                 }
@@ -615,6 +650,9 @@ impl Wm {
                                 .clients
                                 .iter()
                                 .any(|client| client.window == pulse.window)
+                            && self
+                                .client_output_index(pulse.window)
+                                .is_none_or(|output| due.get(output).copied().unwrap_or(true))
                     })
                     .map(|pulse| pulse.window)
                     .collect();
@@ -635,7 +673,7 @@ impl Wm {
                     }
                 }
 
-                self.update_ghosts();
+                self.update_ghosts(&due);
             }
 
             // Damage baselines are only useful while a decoration is being
@@ -657,6 +695,8 @@ impl Wm {
 
             let mut bars = std::mem::take(&mut self.bars);
             for bar in &mut bars {
+                let output = bar.output_index();
+                let frame_due = due.get(output).copied().unwrap_or(false);
                 if let Err(err) = bar.tick(self, frame_due) {
                     tracing::warn!(%err, "bar update failed");
                 }
@@ -667,6 +707,8 @@ impl Wm {
 
             let mut docks = std::mem::take(&mut self.docks);
             for dock in &mut docks {
+                let output = dock.output_index();
+                let frame_due = due.get(output).copied().unwrap_or(false);
                 if let Err(err) = dock.tick(self, frame_due) {
                     tracing::warn!(%err, "dock update failed");
                 }
@@ -691,21 +733,26 @@ impl Wm {
             // next clock tick; otherwise the fallback above only fires after the
             // one-second poll timeout, which is the stall it exists to avoid.
             let waiting_sync = self.sync.values().any(|state| state.waiting);
-            let decor_animating = self.decor_flash.is_some_and(|(_, _, started)| {
-                started.elapsed() < self.theme.animations.flash_duration()
-            });
-            let redrawing = self.bars.iter().any(Bar::animation_active)
-                || self.docks.iter().any(Dock::animation_active)
-                || decor_animating
-                || !self.window_pulses.is_empty()
-                || !self.ghosts.is_empty();
-            let timeout = if redrawing || waiting_sync {
-                // Sleep until the next frame is due rather than for a flat
-                // "about one frame": a timeout a fraction shorter than the
-                // frame interval woke one millisecond early, the deadline check
-                // then skipped the frame, and the animation ran at half rate.
-                let due = FRAME_INTERVAL.saturating_sub(self.last_animation_frame.elapsed());
-                libc::c_int::try_from(due.as_millis().clamp(1, 16)).unwrap_or(16)
+            let timeout = if waiting_sync || !active_outputs.is_empty() {
+                // Sleep until the nearest output's next frame. Round up to the
+                // next millisecond: waking a fraction early made the deadline
+                // check skip a frame and halve the animation rate on a display
+                // whose interval is not an exact number of milliseconds.
+                let mut remaining = if active_outputs.is_empty() {
+                    Duration::from_millis(16)
+                } else {
+                    Duration::from_secs(1)
+                };
+                for &output in &active_outputs {
+                    let interval = self.frame_interval_for_output(output);
+                    let elapsed = self
+                        .frame_clock
+                        .get(output)
+                        .map_or(interval, |last| last.elapsed());
+                    remaining = remaining.min(interval.saturating_sub(elapsed));
+                }
+                let millis = remaining.as_micros().div_ceil(1000);
+                libc::c_int::try_from(millis.max(1)).unwrap_or(1).min(1000)
             } else {
                 TICK_MS
             };
@@ -1486,6 +1533,10 @@ impl Wm {
         if width == 0 || height == 0 {
             return;
         }
+        let output = self.output_index_at(
+            i32::from(x) + i32::from(width) / 2,
+            i32::from(y) + i32::from(height) / 2,
+        );
         let radius = self.theme.radius_frame(scale);
         let animations = self.theme.animations;
         let ring = match kind {
@@ -1574,11 +1625,12 @@ impl Wm {
             height,
             radius,
             kind,
+            output,
         });
         let _ = self.x11.conn.flush();
     }
 
-    fn update_ghosts(&mut self) {
+    fn update_ghosts(&mut self, due: &[bool]) {
         if self.ghosts.is_empty() {
             return;
         }
@@ -1590,6 +1642,10 @@ impl Wm {
             .clamp(0.0, 1.0);
             if progress >= 1.0 {
                 let _ = self.x11.conn.destroy_window(ghost.window);
+                continue;
+            }
+            if !due.get(ghost.output).copied().unwrap_or(true) {
+                keep.push(ghost);
                 continue;
             }
             let (inset, thickness) = match ghost.kind {
@@ -1989,6 +2045,68 @@ impl Wm {
     }
 
     /// Output the focused window is on, else the primary one.
+    /// Output containing a root point, falling back to the primary output.
+    fn output_index_at(&self, x: i32, y: i32) -> usize {
+        self.outputs
+            .iter()
+            .position(|output| output.contains(x, y))
+            .or_else(|| self.outputs.iter().position(|output| output.primary))
+            .unwrap_or(0)
+    }
+
+    /// Output a client is centred on. Used for resize pacing and for the
+    /// window-owned animations (pulses, close ghosts, click flashes).
+    fn client_output_index(&self, window: Window) -> Option<usize> {
+        let client = self.clients.iter().find(|client| client.window == window)?;
+        Some(self.output_index_at(
+            i32::from(client.x) + i32::from(client.width) / 2,
+            i32::from(client.y) + i32::from(client.height) / 2,
+        ))
+    }
+
+    fn frame_interval_for_output(&self, output: usize) -> Duration {
+        if let Some(interval) = self.frame_override {
+            return interval;
+        }
+        self.outputs
+            .get(output)
+            .map_or(Duration::from_micros(16_666), |output| {
+                output.frame_interval()
+            })
+    }
+
+    /// Outputs with something animating right now. Only those outputs need a
+    /// frame deadline; an idle 60 Hz monitor does not slow down a 144 Hz one.
+    fn animation_outputs(&self) -> Vec<usize> {
+        let mut outputs = Vec::new();
+        outputs.extend(
+            self.bars
+                .iter()
+                .filter(|bar| bar.animation_active())
+                .map(|bar| bar.output_index()),
+        );
+        outputs.extend(
+            self.docks
+                .iter()
+                .filter(|dock| dock.animation_active())
+                .map(|dock| dock.output_index()),
+        );
+        if let Some((window, _, _)) = self.decor_flash
+            && let Some(output) = self.client_output_index(window)
+        {
+            outputs.push(output);
+        }
+        outputs.extend(
+            self.window_pulses
+                .iter()
+                .filter_map(|pulse| self.client_output_index(pulse.window)),
+        );
+        outputs.extend(self.ghosts.iter().map(|ghost| ghost.output));
+        outputs.sort_unstable();
+        outputs.dedup();
+        outputs
+    }
+
     fn focused_output_index(&self) -> usize {
         if let Some(window) = self.focus
             && let Some(client) = self.clients.iter().find(|client| client.window == window)
@@ -4304,10 +4422,12 @@ impl Wm {
         }
 
         let now = Instant::now();
+        let interval =
+            self.frame_interval_for_output(self.client_output_index(window).unwrap_or(0));
         if !force
             && self
                 .last_drag_redraw
-                .is_some_and(|last| now.duration_since(last) < Duration::from_millis(16))
+                .is_some_and(|last| now.duration_since(last) < interval)
         {
             return;
         }
@@ -4669,10 +4789,12 @@ impl Wm {
                     output.width, output.height, output.x, output.y
                 ),
                 scale = output.scale,
+                refresh_hz = output.refresh_hz,
                 "output"
             );
         }
         self.outputs = outputs;
+        self.frame_clock = vec![Instant::now(); self.outputs.len()];
         let cursor_scale = self
             .outputs
             .iter()

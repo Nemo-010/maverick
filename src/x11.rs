@@ -8,6 +8,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::os::fd::AsRawFd;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use x11rb::connection::{Connection, RequestConnection};
@@ -35,6 +36,9 @@ pub struct Output {
     /// The scale this monitor asks for: its `DPI` over 96, or the
     /// desktop-wide fallback when it publishes none. See [`crate::scale`].
     pub scale: f64,
+    /// Vertical refresh of the mode currently driving the output. 60 when the
+    /// server does not expose usable mode timings.
+    pub refresh_hz: f32,
     pub primary: bool,
 }
 
@@ -44,6 +48,16 @@ impl Output {
             && py >= i32::from(self.y)
             && px < i32::from(self.x) + i32::from(self.width)
             && py < i32::from(self.y) + i32::from(self.height)
+    }
+
+    /// One display frame for this output.
+    pub fn frame_interval(&self) -> Duration {
+        let hz = if self.refresh_hz.is_finite() && self.refresh_hz >= 20.0 {
+            self.refresh_hz
+        } else {
+            60.0
+        };
+        Duration::from_secs_f64(1.0 / f64::from(hz))
     }
 }
 
@@ -362,13 +376,14 @@ impl X11 {
         let mut outputs: Vec<Output> = self
             .monitor_dpi
             .named_monitors()
-            .map(|(name, bounds, dpi)| Output {
+            .map(|(name, bounds, dpi, refresh_hz)| Output {
                 name: name.to_string(),
                 x: bounds.x as i16,
                 y: bounds.y as i16,
                 width: bounds.width as u16,
                 height: bounds.height as u16,
                 scale: crate::scale::MonitorDpi::dpi_to_scale(dpi),
+                refresh_hz: refresh_hz.unwrap_or(60.0),
                 primary: false,
             })
             .collect();
@@ -383,6 +398,7 @@ impl X11 {
                 width: self.width,
                 height: self.height,
                 scale: crate::scale::MonitorDpi::dpi_to_scale(self.monitor_dpi.startup_dpi()),
+                refresh_hz: 60.0,
                 primary: true,
             });
         }
@@ -1088,4 +1104,30 @@ fn find_argb_visual(conn: &RustConnection, screen_num: usize) -> Option<(u8, u32
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn output(refresh_hz: f32) -> Output {
+        Output {
+            name: "test".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale: 1.0,
+            refresh_hz,
+            primary: true,
+        }
+    }
+
+    #[test]
+    fn frame_interval_tracks_refresh_and_falls_back() {
+        assert!((output(60.0).frame_interval().as_secs_f64() - 1.0 / 60.0).abs() < 1e-9);
+        assert!((output(144.0).frame_interval().as_secs_f64() - 1.0 / 144.0).abs() < 1e-9);
+        assert!((output(0.0).frame_interval().as_secs_f64() - 1.0 / 60.0).abs() < 1e-9);
+        assert!((output(f32::NAN).frame_interval().as_secs_f64() - 1.0 / 60.0).abs() < 1e-9);
+    }
 }

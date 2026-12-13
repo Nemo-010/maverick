@@ -354,6 +354,25 @@ These target the damage, SHM and animation work specifically.
 - [ ] Resize a decorated window quickly: the title strip and edges follow the
       new width without tearing or a one-frame-old strip.
 
+### Refresh pacing
+
+- [ ] The startup log's `output` line reports the refresh the monitor is
+      actually running (`refresh_hz=`). Xvfb has no usable mode timings and
+      must report the 60 Hz fallback.
+- [ ] On a 120/144 Hz display, a maximize pulse, close ghost and launcher
+      click flash update at that refresh, not at 60 Hz. A 240 fps capture (or a
+      frame counter) distinguishes the two; `MAVERICK_FRAME_MS=16.666` caps the
+      same animation at 60 Hz for comparison.
+- [ ] With two outputs of different refresh, animate a window on the faster
+      output: the slow output's bar must not cap it. Move the window to the
+      slow output and confirm it is paced there instead.
+- [ ] Resize a window on a high-refresh output and confirm the geometry steps
+      follow that output's cadence, not a fixed 16 ms.
+- [ ] `MAVERICK_FRAME_MS=8.333` changes the pacing (a bar flash should produce
+      roughly twice the distinct frames of the default 60 Hz Xvfb run).
+- [ ] The unit tests cover mode refresh derivation (`dot_clock`, `htotal`,
+      `vtotal`) and the 60 Hz fallback for zero or absurd timings.
+
 ### Upload accounting
 
 Run with:
@@ -504,8 +523,9 @@ Before calling a change done:
       `MAVERICK_NO_SHM=1` parity, launcher wheel scroll and scrollbar drag.
 - [ ] If resize code changed: corner and edge drags, a fast out-and-back drag,
       final client size, and scale 2.
-- [ ] If animation code changed: pulse/hover visual pass and the pixel-identical
-      comparison.
+- [ ] If animation code changed: pulse/hover visual pass, the pixel-identical
+      comparison, and refresh pacing at 60 Hz and a higher-refresh output (or
+      via `MAVERICK_FRAME_MS`).
 - [ ] If window management changed: two-client focus, move, resize, maximize,
       close, workspace switch.
 - [ ] README/PERFORMANCE updated if behaviour, defaults or measured numbers

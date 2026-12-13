@@ -164,9 +164,10 @@ Interactive resize has one job the rest of the frame pipeline does not: the
 frame and the client content must stay the same rectangle on screen.
 
 - Frame, client and title strip are applied in **one step**, at most once per
-  16 ms (about one display frame). Configuring the frame on every motion while
-  the client lagged at 60 Hz let the border run ahead and exposed the frame
-  background during a fast drag.
+  frame of the output the window is on: 16.7 ms on a 60 Hz panel, 6.9 ms on a
+  144 Hz one. Configuring the frame on every motion while the client lagged
+  let the border run ahead and exposed the frame background during a fast
+  drag.
 - The release applies the final pointer position, so the last motion can never
   be left inside the throttle window.
 - Motion that produces the same clamped geometry no longer re-sends both
@@ -183,14 +184,15 @@ motions, 10 ms apart, out and back), median of three runs:
 | Metric | Before | After | Change |
 |---|---:|---:|---:|
 | WM CPU, 1.2 s drag | 90.5 ms | 93.2 ms | +3% |
-| Frame/client steps | every motion | one 16 ms step | — |
-| Title strip | 50 ms | 16 ms | **3× smoother** |
+| Frame/client steps | every motion | one output frame (16.7 ms here) | — |
+| Title strip | 50 ms | one output frame | **3× smoother** |
 | Client resizes, 192 motions | 192 | 49 | **−74%** |
 
 The CPU is essentially unchanged; the difference is that the frame and the
 client are never out of step, and the release always lands on the pointer's
-final geometry. A heavy toolkit is asked to relayout at most 60 times a second
-instead of once per motion event.
+final geometry. A heavy toolkit is asked to relayout at most once per display
+frame instead of once per motion event. Xvfb publishes no mode timings, so the
+numbers above use the 60 Hz fallback.
 
 ## Close animation
 
@@ -455,9 +457,26 @@ Every pulse and flash used to be redrawn on each loop pass. While uploads cost
 a synchronisation, that was self-limiting; once MIT-SHM completion events
 replaced the synchronisation (below), each upload woke the loop, which drew
 another frame, which uploaded again — a pulse ran at whatever rate the server
-answered. All animation now shares one 16.7 ms frame deadline, and the poll
-timeout is the time *remaining* until that deadline instead of a flat 16 ms
-(which woke a fraction early and had the deadline skip every other frame).
+answered. Every output now has its own frame deadline, derived from the vertical refresh
+of the mode currently driving its RandR CRTC. The poll timeout is the time
+remaining until the nearest active output's deadline, rounded up to the next
+millisecond, instead of a flat 16 ms (which woke a fraction early and had the
+deadline skip every other frame).
+
+### Refresh detection and per-output pacing
+
+- At startup and on every RandR layout change, each monitor's current output
+  and CRTC mode are read. The refresh is
+  `dot_clock / (htotal * vtotal)`, clamped to a believable 20–500 Hz; a mode
+  without timings (Xvfb reports one) falls back to 60 Hz.
+- `Output` carries that refresh. Bars and docks pass the frame deadline of
+  their own output to `tick`, window pulses and close ghosts use the output of
+  their client, and resize uses the output the window is on. A 60 Hz secondary
+  monitor no longer caps an animation on a 144 Hz one.
+- `MAVERICK_FRAME_MS` overrides the interval for every output, which is how
+  the pacing is tested on Xvfb. With the 60 Hz fallback a bar flash produced
+  22 distinct frames in 0.7 s; with `MAVERICK_FRAME_MS=8.333` (120 Hz) the same
+  flash produced 40.
 
 ### Round trips on window paths
 
@@ -473,7 +492,7 @@ timeout is the time *remaining* until that deadline instead of a flat 16 ms
 ### MIT-SHM: completion events instead of a synchronisation
 
 A shared-memory segment must not be refilled until the server has read it. The
-pool learned that by calling `XSync`, and because a 60 Hz animation uploads the
+pool learned that by calling `XSync`, and because an animation uploads the
 same strip size every frame, that was a round trip per frame — measured at
 0.4 ms each, on Xvfb, in the middle of the animation. `ShmPutImage` now asks
 for a completion event, the loop releases the segment when it arrives, and the
