@@ -1068,6 +1068,19 @@ pub fn raster_damage(previous: &Raster, current: &Raster) -> Vec<(i32, i32, u16,
     let width = usize::from(current.width);
     let mut out: Vec<(i32, i32, u16, u16)> = Vec::new();
     let mut open: Option<(usize, usize, usize, usize)> = None;
+    // One cheap pass over the rows first. When enough of them differ, the
+    // result can only be one full upload, and scanning every pixel of a strip
+    // that a pulse ring is moving across would be wasted work.
+    let mut changed_rows = 0usize;
+    for y in 0..usize::from(current.height) {
+        let start = y * width * 4;
+        if previous.data[start..start + width * 4] != current.data[start..start + width * 4] {
+            changed_rows += 1;
+        }
+    }
+    if changed_rows * 100 >= usize::from(current.height) * 60 {
+        return vec![(0, 0, current.width, current.height)];
+    }
 
     for y in 0..usize::from(current.height) {
         let start = y * width * 4;
@@ -1092,11 +1105,33 @@ pub fn raster_damage(previous: &Raster, current: &Raster) -> Vec<(i32, i32, u16,
         }
         let mut first = None;
         let mut last = 0usize;
-        for x in 0..width {
-            let at = x * 4;
+        // Compare the row in eight-byte chunks: two pixels at a time, which
+        // halves the number of comparisons and, more importantly, lets the
+        // compiler emit a single load-compare per chunk instead of a slice
+        // comparison per pixel. A moving pulse ring changes most rows, so this
+        // scan is on the animation path.
+        for (index, (old_chunk, new_chunk)) in
+            old.chunks_exact(8).zip(new.chunks_exact(8)).enumerate()
+        {
+            if old_chunk == new_chunk {
+                continue;
+            }
+            let pixel = index * 2;
+            let head = pixel * 4;
+            let first_differs = old[head..head + 4] != new[head..head + 4];
+            let second_differs = old[head + 4..head + 8] != new[head + 4..head + 8];
+            let chunk_first = if first_differs { pixel } else { pixel + 1 };
+            let chunk_last = if second_differs { pixel + 1 } else { pixel };
+            first.get_or_insert(chunk_first);
+            last = chunk_last;
+        }
+        if width % 2 == 1 {
+            // An odd-width row has one pixel the chunk pass cannot reach.
+            let pixel = width - 1;
+            let at = pixel * 4;
             if old[at..at + 4] != new[at..at + 4] {
-                first.get_or_insert(x);
-                last = x;
+                first.get_or_insert(pixel);
+                last = pixel;
             }
         }
         let Some(first) = first else {
@@ -1150,6 +1185,19 @@ pub fn raster_region(raster: &Raster, x: i32, y: i32, width: u16, height: u16) -
         data.extend_from_slice(&raster.data[source..source + usize::from(width) * 4]);
     }
     data
+}
+
+/// `value / 255`, rounded down, without a division.
+///
+/// The divisor is always the alpha of a pixel, so a `/ 255` here compiles to a
+/// real 32-bit divide — tens of cycles in the innermost loop of every glyph,
+/// icon and decoration blit. The multiply-shift form is exact for every input
+/// up to `255 * 255` and gives bit-identical results to the divide, so the
+/// rendered pixels do not change.
+#[inline]
+pub fn div255(value: u32) -> u32 {
+    // 0x8081 / 2^23 == 1/255 for this range.
+    (value * 0x8081) >> 23
 }
 
 /// A rectangle with superellipse corners of a fixed radius. Unlike
@@ -1265,6 +1313,18 @@ fn resolve_theme_dir(name: &str) -> Option<PathBuf> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod div255_tests {
+    use super::div255;
+
+    #[test]
+    fn dividing_by_255_matches_the_arithmetic_division() {
+        for value in 0..=(255 * 255) {
+            assert_eq!(div255(value), value / 255, "value {value}");
+        }
+    }
 }
 
 #[cfg(test)]

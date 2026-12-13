@@ -19,7 +19,7 @@ use crate::client::{BaseKey, DecorCache, EdgeKey};
 use crate::config::{Button, Decorations};
 use crate::damage::upload_raster_diff;
 use crate::text::TextEngine;
-use crate::theme::{Raster, Theme};
+use crate::theme::{Raster, Theme, div255};
 use crate::x11::X11;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,14 +193,17 @@ pub fn draw_frame(
     // The shape depends only on the frame size and radius. Hover, pulse and
     // close animations redraw the same window many times; re-sending the Shape
     // request on each of those frames was pure overhead.
-    if cache.shape != Some((width, height, radius)) {
-        cache.shape = Some((width, height, radius));
-        let pixel = (u32::from(background.r) << 16)
-            | (u32::from(background.g) << 8)
-            | u32::from(background.b);
+    // Opaque, because the bands below are cleared with it and an ARGB window
+    // background of zero alpha would leave them transparent.
+    let background_pixel = (0xff << 24)
+        | (u32::from(background.r) << 16)
+        | (u32::from(background.g) << 8)
+        | u32::from(background.b);
+    if cache.shape != Some((width, height, radius, background_pixel)) {
+        cache.shape = Some((width, height, radius, background_pixel));
         let _ = x11.conn.change_window_attributes(
             frame,
-            &ChangeWindowAttributesAux::new().background_pixel(pixel),
+            &ChangeWindowAttributesAux::new().background_pixel(background_pixel),
         );
         if let Err(err) =
             maverick_ui::shape::squircle_corners(&x11.conn, frame, width, height, radius)
@@ -341,7 +344,6 @@ pub fn draw_frame(
             );
         }
     }
-
     let depth = x11.frame_depth();
     let previous = cache.strip.take();
     upload_raster_diff(x11, frame, depth, previous.as_ref(), &canvas)?;
@@ -616,47 +618,45 @@ fn paint_frame_edges(
     let side_height = height.saturating_sub(strip);
     let side_band = side_width.min(width / 2);
     let bottom_band = bottom.min(height / 2);
-    let background_pixel = [background.r, background.g, background.b, 0xff];
 
     // Repaint the whole border band, not just the old one-pixel outline. This
     // clears the previous frame of a moving maximise ring as well as a fading
     // open/close pulse.
+    //
+    // The bands are one solid colour, which is the frame's background, so the
+    // server can fill them itself: two requests and no pixel data instead of
+    // two device-pixel buffers, their swizzle and their upload. A 4K frame has
+    // tens of thousands of those pixels in every pulse frame.
+    let __c0 = std::time::Instant::now();
     if side_height > 0 && side_band > 0 {
-        let mut pixels = vec![0u8; usize::from(side_band) * usize::from(side_height) * 4];
-        for pixel in pixels.chunks_exact_mut(4) {
-            pixel.copy_from_slice(&background_pixel);
-        }
-        x11.put_rgba_region(
+        let _ = x11.conn.clear_area(
+            false,
             frame,
-            depth,
-            (0, strip as i16),
+            0,
+            i16::try_from(strip).unwrap_or(0),
             side_band,
             side_height,
-            &pixels,
-        )?;
-        x11.put_rgba_region(
+        );
+        let _ = x11.conn.clear_area(
+            false,
             frame,
-            depth,
-            ((width - side_band) as i16, strip as i16),
+            i16::try_from(width - side_band).unwrap_or(0),
+            i16::try_from(strip).unwrap_or(0),
             side_band,
             side_height,
-            &pixels,
-        )?;
+        );
     }
     if bottom_band > 0 {
-        let mut pixels = vec![0u8; usize::from(width) * usize::from(bottom_band) * 4];
-        for pixel in pixels.chunks_exact_mut(4) {
-            pixel.copy_from_slice(&background_pixel);
-        }
-        x11.put_rgba_region(
+        let _ = x11.conn.clear_area(
+            false,
             frame,
-            depth,
-            (0, (height - bottom_band) as i16),
+            0,
+            i16::try_from(height - bottom_band).unwrap_or(0),
             width,
             bottom_band,
-            &pixels,
-        )?;
+        );
     }
+    let _ = background;
 
     let paint_column = |offset: u16, length: u16, pixel: [u8; 4]| -> Result<()> {
         if length == 0 || offset * 2 >= width {
@@ -937,53 +937,61 @@ fn ellipsize(text: &TextEngine, value: &str, px: f32, available: f32) -> String 
 /// Copy `source` onto `target` at (`x`, `y`), multiplying alpha by `opacity`.
 ///
 /// Source-over, both premultiplied, so no unpremultiply round trip is needed.
+/// The clip is computed once and the opacity factors are lifted out of the
+/// loop: this runs for every icon and every decoration stripe, and the original
+/// per-pixel bounds tests and runtime divisions showed up in the launcher's
+/// row rendering.
 pub fn blit(target: &mut Raster, source: &Raster, x: i32, y: i32, opacity: f32) {
     let tw = i32::from(target.width);
     let th = i32::from(target.height);
     let sw = i32::from(source.width);
     let sh = i32::from(source.height);
 
-    for row in 0..sh {
-        let ty = y + row;
-        if ty < 0 || ty >= th {
-            continue;
-        }
+    // The part of the source that lands inside the destination.
+    let left = x.max(0);
+    let top = y.max(0);
+    let right = (x + sw).min(tw);
+    let bottom = (y + sh).min(th);
+    if left >= right || top >= bottom {
+        return;
+    }
 
-        for col in 0..sw {
-            let tx = x + col;
-            if tx < 0 || tx >= tw {
-                continue;
-            }
+    let opacity = opacity.clamp(0.0, 1.0);
+    let factor = (opacity * 255.0) as u32;
+    if factor == 0 {
+        return;
+    }
 
-            let src_at = ((row * sw + col) * 4) as usize;
-            let dst_at = ((ty * tw + tx) * 4) as usize;
+    for row in top..bottom {
+        let src_row = (row - y) * sw;
+        let dst_row = row * tw;
 
-            let mut sa = source.data[src_at + 3];
-            let mut sr = source.data[src_at];
-            let mut sg = source.data[src_at + 1];
-            let mut sb = source.data[src_at + 2];
+        for col in left..right {
+            let src_at = ((src_row + (col - x)) * 4) as usize;
+            let dst_at = ((dst_row + col) * 4) as usize;
 
-            if opacity < 1.0 {
-                let factor = (opacity.clamp(0.0, 1.0) * 255.0) as u32;
-                sa = ((u32::from(sa) * factor) / 255) as u8;
-                sr = ((u32::from(sr) * factor) / 255) as u8;
-                sg = ((u32::from(sg) * factor) / 255) as u8;
-                sb = ((u32::from(sb) * factor) / 255) as u8;
-            }
-
+            let mut sa = u32::from(source.data[src_at + 3]);
             if sa == 0 {
                 continue;
             }
+            let (mut sr, mut sg, mut sb) = (
+                u32::from(source.data[src_at]),
+                u32::from(source.data[src_at + 1]),
+                u32::from(source.data[src_at + 2]),
+            );
 
-            let inv = 255 - u32::from(sa);
-            target.data[dst_at] =
-                (u32::from(sr) + u32::from(target.data[dst_at]) * inv / 255) as u8;
-            target.data[dst_at + 1] =
-                (u32::from(sg) + u32::from(target.data[dst_at + 1]) * inv / 255) as u8;
-            target.data[dst_at + 2] =
-                (u32::from(sb) + u32::from(target.data[dst_at + 2]) * inv / 255) as u8;
-            target.data[dst_at + 3] =
-                (u32::from(sa) + u32::from(target.data[dst_at + 3]) * inv / 255) as u8;
+            if factor < 255 {
+                sa = div255(sa * factor);
+                sr = div255(sr * factor);
+                sg = div255(sg * factor);
+                sb = div255(sb * factor);
+            }
+
+            let inv = 255 - sa;
+            target.data[dst_at] = (sr + div255(u32::from(target.data[dst_at]) * inv)) as u8;
+            target.data[dst_at + 1] = (sg + div255(u32::from(target.data[dst_at + 1]) * inv)) as u8;
+            target.data[dst_at + 2] = (sb + div255(u32::from(target.data[dst_at + 2]) * inv)) as u8;
+            target.data[dst_at + 3] = (sa + div255(u32::from(target.data[dst_at + 3]) * inv)) as u8;
         }
     }
 }
