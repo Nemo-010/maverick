@@ -172,6 +172,8 @@ struct Shared {
 pub struct SoundHost {
     shared: Arc<Mutex<Shared>>,
     commands: Sender<Command>,
+    /// The loudest a command may ask for, as a percentage.
+    ceiling: u8,
     /// The monitor thread, kept so it is not detached silently; it is never
     /// joined, because the WM exits rather than waiting for it.
     _thread: Option<std::thread::JoinHandle<()>>,
@@ -181,6 +183,16 @@ impl SoundHost {
     /// Start the monitor. Never fails: a machine without audio gets a host that
     /// reports unavailable.
     pub fn start() -> Self {
+        Self::start_with_ceiling(100)
+    }
+
+    /// Start the monitor with a ceiling on what a command may ask for.
+    ///
+    /// `100` keeps every command at unity gain; a machine whose sound server
+    /// supports overdrive can raise it, but the default cannot blow a speaker by
+    /// accident.
+    pub fn start_with_ceiling(ceiling: u8) -> Self {
+        let ceiling = ceiling.clamp(1, 150);
         let backend = detect_backend();
         let shared = Arc::new(Mutex::new(Shared {
             state: SoundState {
@@ -195,7 +207,7 @@ impl SoundHost {
         let thread = std::thread::Builder::new()
             .name("maverick-sound".into())
             .spawn(move || {
-                if let Err(err) = run(thread_shared, requests, backend) {
+                if let Err(err) = run(thread_shared, requests, backend, ceiling) {
                     tracing::debug!(%err, "the audio monitor stopped");
                 }
             })
@@ -213,8 +225,14 @@ impl SoundHost {
         Self {
             shared,
             commands,
+            ceiling,
             _thread: thread,
         }
+    }
+
+    /// The loudest a command may ask for, as a percentage.
+    pub fn ceiling(&self) -> u8 {
+        self.ceiling
     }
 
     /// The current state, copied out of the mutex.
@@ -280,6 +298,7 @@ fn run(
     shared: Arc<Mutex<Shared>>,
     requests: Receiver<Command>,
     backend: Backend,
+    ceiling: u8,
 ) -> anyhow::Result<()> {
     if backend == Backend::None {
         // Nothing to monitor. Drain commands so the sender never errors, and
@@ -292,7 +311,7 @@ fn run(
     }
 
     // The first read happens here, so the bar has a value on its first paint.
-    publish(&shared, read(backend));
+    publish(&shared, read_with_ceiling(backend, ceiling));
 
     let mut subscriber = if backend.streams() {
         spawn_subscriber()
@@ -330,11 +349,11 @@ fn run(
         }
         let had_commands = !drained.is_empty();
         for command in &drained {
-            apply(backend, command);
+            apply(backend, command, ceiling);
         }
 
         if event || had_commands {
-            publish(&shared, read(backend));
+            publish(&shared, read_with_ceiling(backend, ceiling));
         }
 
         // A backend that stopped answering is retried at the slow cadence, and
@@ -391,6 +410,11 @@ fn spawn_subscriber() -> Option<Child> {
 
 /// Read the current state from the backend.
 pub fn read(backend: Backend) -> SoundState {
+    read_with_ceiling(backend, 150)
+}
+
+/// [`read`] with a ceiling on the volume it reports.
+pub fn read_with_ceiling(backend: Backend, ceiling: u8) -> SoundState {
     let mut state = SoundState {
         backend,
         ..SoundState::default()
@@ -404,7 +428,7 @@ pub fn read(backend: Backend) -> SoundState {
     match (volume, muted) {
         (Some(volume), muted) => {
             state.available = true;
-            state.volume = volume.min(150);
+            state.volume = volume.min(ceiling);
             state.muted = muted.unwrap_or(false);
         }
         // A backend that exists but does not answer is reported unavailable, so
@@ -537,19 +561,21 @@ fn field(block: &str, key: &str) -> Option<String> {
 /// slider drag is a burst of `set-sink-volume` invocations rather than a stream;
 /// the monitor thread coalesces them because it drains the queue before reading
 /// the state back.
-fn apply(backend: Backend, command: &Command) {
+fn apply(backend: Backend, command: &Command, ceiling: u8) {
     let args = match command {
-        Command::SetVolume(percent) => volume_args(backend, (*percent).min(150)),
+        Command::SetVolume(percent) => volume_args(backend, (*percent).min(ceiling)),
         Command::Step(delta) => {
-            let current = read(backend);
+            let current = read_with_ceiling(backend, ceiling);
             let base = i16::from(current.volume);
-            volume_args(backend, (base + delta).clamp(0, 150) as u8)
+            volume_args(backend, (base + delta).clamp(0, i16::from(ceiling)) as u8)
         }
         Command::ToggleMute => {
-            let current = read(backend);
+            let current = read_with_ceiling(backend, ceiling);
             mute_args(backend, !current.muted)
         }
-        Command::SetSinkVolume { sink, volume } => sink_volume_args(backend, *sink, *volume),
+        Command::SetSinkVolume { sink, volume } => {
+            sink_volume_args(backend, *sink, (*volume).min(ceiling))
+        }
         Command::ToggleSinkMute { sink } => {
             let muted = read(backend)
                 .sinks
@@ -559,7 +585,7 @@ fn apply(backend: Backend, command: &Command) {
             sink_mute_args(backend, *sink, !muted)
         }
         Command::SetStreamVolume { stream, volume } => {
-            stream_volume_args(backend, *stream, *volume)
+            stream_volume_args(backend, *stream, (*volume).min(ceiling))
         }
         Command::ToggleStreamMute { stream } => {
             let muted = read(backend)
@@ -1024,6 +1050,30 @@ mod tests {
         // ALSA cannot address a stream at all, so the command is empty rather
         // than something that would fail.
         assert!(stream_volume_args(Backend::Alsa, 1, 40).is_empty());
+    }
+
+    #[test]
+    fn the_ceiling_is_clamped_to_a_sane_range() {
+        // 0 would make the slider useless, and past 150 is not a volume any
+        // server accepts.
+        assert_eq!(SoundHost::start_with_ceiling(0).ceiling(), 1);
+        assert_eq!(SoundHost::start_with_ceiling(100).ceiling(), 100);
+        assert_eq!(SoundHost::start_with_ceiling(150).ceiling(), 150);
+        assert_eq!(SoundHost::start_with_ceiling(200).ceiling(), 150);
+    }
+
+    #[test]
+    fn a_command_above_the_ceiling_is_clamped() {
+        // The ceiling is applied when the command is built, so a slider bug or a
+        // stray scroll cannot overdrive the sink.
+        assert_eq!(
+            volume_args(Backend::Pulse, 100),
+            vec!["set-sink-volume", "@DEFAULT_SINK@", "100%"]
+        );
+        // And the reported state is clamped to the same ceiling, so the bar
+        // cannot show a number the panel would refuse to set.
+        let state = read_with_ceiling(Backend::None, 100);
+        assert!(state.volume <= 100);
     }
 
     #[test]

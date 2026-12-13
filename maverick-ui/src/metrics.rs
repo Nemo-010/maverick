@@ -284,6 +284,12 @@ metrics_group! {
         row_height: f64 = 30.0,
         /// Height of a gap that separates groups.
         separator_height: f64 = 8.0,
+        /// Height of a section heading, including the space above it.
+        heading_height: f64 = 26.0,
+        /// Font size of a section heading.
+        heading_font_size: f64 = 9.0,
+        /// Gap between a section heading's label and the rule that follows it.
+        heading_gap: f64 = 8.0,
         /// Padding on the left and right.
         padding: f64 = 12.0,
         /// Padding above and below the content.
@@ -304,12 +310,24 @@ metrics_group! {
         label_gap: f64 = 8.0,
         /// Inset of a row's highlight pill from the panel edge.
         row_inset: f64 = 2.0,
-        /// Opacity of a slider's filled portion.
-        fill_opacity: f64 = 0.9,
-        /// Opacity of a slider's empty portion.
-        track_opacity: f64 = 0.25,
+        /// Opacity of a slider's filled portion, on top of whatever alpha the
+        /// paint itself carries. `1.0` uses the paint as given, which is the
+        /// predictable default: a theme sets the transparency in the paint.
+        fill_opacity: f64 = 1.0,
+        /// Opacity of a slider's empty portion, likewise on top of the paint's
+        /// own alpha.
+        track_opacity: f64 = 1.0,
+        /// The loudest a slider can ask for, as a percentage. `100` keeps a
+        /// slider at unity gain; a sound server that supports overdrive can be
+        /// allowed up to 150, but the default must not be able to blow a
+        /// speaker by accident.
+        max_volume: f64 = 100.0,
         /// The panel is never narrower than this.
         min_width: f64 = 200.0,
+        /// How much of a row's width the label column may take, as a fraction.
+        /// The rest is the slider and the value column; a label wider than this
+        /// is ellipsised rather than allowed to run over them.
+        label_share: f64 = 0.45,
     }
 }
 

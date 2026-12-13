@@ -10,7 +10,9 @@
 //! track and knob — comes from the theme.
 
 use anyhow::Result;
-use x11rb::protocol::xproto::{ConnectionExt as _, CreateWindowAux, EventMask, Window};
+use x11rb::protocol::xproto::{
+    ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, Window,
+};
 
 use crate::text::TextEngine;
 use crate::theme::{Raster, Theme};
@@ -65,6 +67,10 @@ pub struct PanelRow {
     pub action: Option<PanelAction>,
     /// Drawn as a gap rather than a row.
     pub separator: bool,
+    /// Drawn as a section heading: the label in the heading font, with a rule
+    /// filling the rest of the width. This is what separates "Outputs" from
+    /// "Applications" so the two lists cannot be read as one.
+    pub heading: bool,
 }
 
 impl PanelRow {
@@ -78,6 +84,7 @@ impl PanelRow {
             selected: false,
             action: None,
             separator: false,
+            heading: false,
         }
     }
 
@@ -86,11 +93,12 @@ impl PanelRow {
         Self {
             label: label.into(),
             value: format!("{volume}%"),
-            slider: Some(volume.min(150)),
+            slider: Some(volume),
             off: false,
             selected: false,
             action: Some(action),
             separator: false,
+            heading: false,
         }
     }
 
@@ -104,6 +112,24 @@ impl PanelRow {
             selected: false,
             action: None,
             separator: true,
+            heading: false,
+        }
+    }
+
+    /// A section heading: "Outputs", "Applications", "Interfaces".
+    ///
+    /// It carries its own space above, so a heading is the whole separation
+    /// between one group and the next.
+    pub fn heading(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            value: String::new(),
+            slider: None,
+            off: false,
+            selected: false,
+            action: None,
+            separator: false,
+            heading: true,
         }
     }
 
@@ -149,6 +175,8 @@ pub struct Panel {
     dirty: bool,
     /// A stable name, so the bar can tell one panel from another.
     pub kind: &'static str,
+    /// The loudest a slider may ask for, as a percentage.
+    max_volume: u8,
 }
 
 impl Panel {
@@ -164,6 +192,7 @@ impl Panel {
         anchor: (i16, i16),
         scale: f64,
         radius: u16,
+        ceiling: u8,
     ) -> Result<Self> {
         let metrics = theme.metrics.panel;
         let (width, height) = measure(&metrics, &rows, scale);
@@ -224,6 +253,7 @@ impl Panel {
             last_uploaded: None,
             dirty: true,
             kind,
+            max_volume: ceiling.clamp(1, 150),
         })
     }
 
@@ -301,7 +331,7 @@ impl Panel {
             return row.action.clone();
         }
         let fraction = ((x - start) as f64 / f64::from(width)).clamp(0.0, 1.0);
-        let volume = (fraction * 150.0).round() as u8;
+        let volume = (fraction * f64::from(self.max_volume)).round() as u8;
         Some(PanelAction::SetVolume {
             target: target_of(row),
             volume,
@@ -338,6 +368,9 @@ impl Panel {
 
     /// Render and upload. Returns the raster that was sent.
     pub fn paint(&mut self, x11: &X11, theme: &mut Theme, text: &TextEngine) -> Result<()> {
+        // A theme reload can change the panel's own metrics while it is open, so
+        // the window is resized to what the rows now need before drawing.
+        self.sync_geometry(x11, theme);
         if !self.dirty && self.last_uploaded.is_some() {
             return Ok(());
         }
@@ -354,6 +387,45 @@ impl Panel {
         Ok(())
     }
 
+    /// Resize the panel to what its rows need under the current theme.
+    ///
+    /// Called before drawing, so a theme that changes `[metrics.panel]` while a
+    /// panel is open is followed instead of clipping. The damage baseline is
+    /// dropped because the window's contents are gone once it changes size.
+    pub fn sync_geometry(&mut self, x11: &X11, theme: &Theme) {
+        let metrics = theme.metrics.panel;
+        let (width, height) = measure(&metrics, &self.rows, self.scale);
+        let (x, y, old_width, old_height) = self.geometry;
+        if (width, height) == (old_width, old_height) {
+            return;
+        }
+        // Keep the anchor: the panel hangs under the bar, so it grows downward
+        // until it would leave the output, then upward.
+        let max_y = (i32::from(x11.height) - i32::from(height)).max(0);
+        let y = i32::from(y).clamp(0, max_y) as i16;
+        self.geometry = (x, y, width, height);
+        self.last_uploaded = None;
+        self.dirty = true;
+        let _ = x11.conn.configure_window(
+            self.window,
+            &ConfigureWindowAux::new()
+                .x(i32::from(x))
+                .y(i32::from(y))
+                .width(u32::from(width))
+                .height(u32::from(height)),
+        );
+        if let Err(err) = maverick_ui::shape::squircle_window(
+            &x11.conn,
+            self.window,
+            width,
+            height,
+            maverick_ui::shape::Corners::top_square_bottom(self.radius),
+            theme.roundness(),
+        ) {
+            tracing::debug!(%err, "cannot reshape the panel after a resize");
+        }
+    }
+
     /// Render the panel into a raster.
     pub fn draw(&mut self, theme: &mut Theme, text: &TextEngine) -> Raster {
         let metrics = theme.metrics.panel;
@@ -366,6 +438,9 @@ impl Panel {
         let header = (metrics.header_height * self.scale) as i32;
         let row_height = (metrics.row_height * self.scale) as i32;
         let separator = (metrics.separator_height * self.scale) as i32;
+        let heading_height = (metrics.heading_height * self.scale) as i32;
+        let heading_px = (metrics.heading_font_size * self.scale) as f32;
+        let heading_gap = (metrics.heading_gap * self.scale) as i32;
         let title_px = (metrics.title_font_size * self.scale) as f32;
         let label_px = (metrics.label_font_size * self.scale) as f32;
         let value_px = (metrics.value_font_size * self.scale) as f32;
@@ -374,6 +449,32 @@ impl Panel {
         let knob = (metrics.knob_radius * self.scale).max(1.0) as f32;
         let baseline_fraction = theme.metrics.text_baseline as f32;
         let roundness = theme.roundness();
+
+        // One label column for the whole panel, so the sliders line up and a
+        // long name is ellipsised instead of running over them. It is the
+        // widest label that fits, capped at a share of the row: an unbounded
+        // column is what let "Starship/Matisse HD Audio Controller Analog
+        // Stereo" overlap the slider and the value.
+        let content = (i32::from(width) - 2 * padding).max(1);
+        let label_max = (content as f64 * metrics.label_share) as i32;
+        let label_column = self
+            .rows
+            .iter()
+            .filter(|row| !row.separator && !row.heading)
+            .map(|row| text.measure(&row.label, label_px).0.round() as i32)
+            .max()
+            .unwrap_or(0)
+            .min(label_max)
+            .max(1);
+        let gap = (metrics.label_gap * self.scale) as i32;
+        let track_start = padding + label_column + gap;
+        let track_end = i32::from(width) - padding - value_width;
+        // The knob is a circle centred on the fill position, so the track is
+        // inset by its radius at both ends: that is what stops the knob from
+        // sitting on top of the value text at 100%.
+        let track_left = track_start + knob as i32;
+        let track_right = track_end - knob as i32;
+        let track_width = (track_right - track_left).max(1);
 
         // Title.
         text.draw_bold(
@@ -384,12 +485,71 @@ impl Panel {
             title_px,
             theme.menu_foreground,
         );
-        crate::theme::fill_rect_opacity(&mut canvas, 0, header - 1, width, 1, theme.divider, 1.0);
+        crate::theme::fill_rect_opacity(
+            &mut canvas,
+            0,
+            header - self.scale.round().max(1.0) as i32,
+            width,
+            self.scale.round().max(1.0) as u16,
+            theme.divider,
+            1.0,
+        );
 
         self.slots.clear();
         let mut top = header + (metrics.vertical_padding * self.scale) as i32;
         for (index, row) in self.rows.iter().enumerate() {
-            let row_h = if row.separator { separator } else { row_height };
+            let row_h = if row.separator {
+                separator
+            } else if row.heading {
+                heading_height
+            } else {
+                row_height
+            };
+
+            // A section heading: a small label with a rule filling the rest of
+            // the width. The rule is the separation, so no extra gap is needed
+            // and the two lists can never read as one.
+            if row.heading {
+                // The label sits in the lower part of the row and a hairline
+                // runs from it to the far padding, at the label's own height.
+                // That trailing rule is the separation: a gap alone let the two
+                // lists read as one.
+                let baseline = top as f32 + row_h as f32 - heading_px * 0.9;
+                let label_width = text.measure(&row.label, heading_px).0.round() as i32;
+                text.draw_bold(
+                    &mut canvas,
+                    &row.label,
+                    padding as f32,
+                    baseline,
+                    heading_px,
+                    theme.menu_foreground_dim,
+                );
+                // The rule starts after the label so it does not underline the
+                // text, and runs to the far padding.
+                let rule_start = padding + label_width + heading_gap;
+                let rule_end = i32::from(width) - padding;
+                let rule_y = baseline.round() as i32 - (heading_px * 0.35) as i32;
+                // One logical pixel, so the rule is as thick at 2x as at 1x.
+                let rule_thickness = self.scale.round().max(1.0) as u16;
+                if rule_end > rule_start {
+                    crate::theme::fill_rect_opacity(
+                        &mut canvas,
+                        rule_start,
+                        rule_y,
+                        (rule_end - rule_start).max(1) as u16,
+                        rule_thickness,
+                        theme.divider,
+                        1.0,
+                    );
+                }
+                self.slots.push(Slot {
+                    top,
+                    height: row_h,
+                    track: None,
+                });
+                top += row_h;
+                continue;
+            }
 
             if row.separator {
                 self.slots.push(Slot {
@@ -418,8 +578,13 @@ impl Panel {
                     (i32::from(width) - 2 * inset).max(1) as f32,
                     row_h as f32,
                 );
-                match crate::theme::squircle_rect(bounds.0, bounds.1, bounds.2, bounds.3, roundness)
-                {
+                // `squircle_surface` keeps the edges straight and rounds only
+                // the corners; `squircle_rect` is a full superellipse, which on
+                // a wide row is an ellipse. Rows are pills, not ovals.
+                let radius = (row_h as f32 * theme.radius_selection()).min(bounds.2 / 2.0);
+                match crate::theme::squircle_surface(
+                    bounds.0, bounds.1, bounds.2, bounds.3, radius, roundness,
+                ) {
                     Some(path) => {
                         theme.paint_path(&mut canvas, bounds, &path, &paint, fallback, opacity)
                     }
@@ -442,9 +607,10 @@ impl Panel {
             } else {
                 theme.menu_foreground
             };
+            let label = ellipsize(text, &row.label, label_px, label_column as f32);
             text.draw(
                 &mut canvas,
-                &row.label,
+                &label,
                 padding as f32,
                 baseline,
                 label_px,
@@ -454,14 +620,10 @@ impl Panel {
             let mut track = None;
             if let Some(volume) = row.slider {
                 {
-                    // The slider fills the space between the label and the
-                    // value column; a long application name gets at most half.
-                    let label_width = text.measure(&row.label, label_px).0 as i32;
-                    let gap = (metrics.label_gap * self.scale) as i32;
-                    let start = (padding + label_width + gap)
-                        .max(padding + (i32::from(width) - 2 * padding) / 2);
-                    let end = i32::from(width) - padding - value_width;
-                    let track_width = (end - start).max(1);
+                    // The slider lives in the column between the label and the
+                    // value, inset by the knob's radius at both ends so the
+                    // knob is never drawn on top of the value text.
+                    let start = track_left;
                     let centre = top + row_h / 2;
 
                     // Empty track.
@@ -476,7 +638,9 @@ impl Panel {
                         metrics.track_opacity as f32,
                     );
                     // Filled portion.
-                    let filled = (track_width as f64 * f64::from(volume) / 150.0).round() as i32;
+                    let filled = (track_width as f64 * f64::from(volume)
+                        / f64::from(self.max_volume.max(1)))
+                    .round() as i32;
                     if filled > 0 {
                         theme.paint_rect(
                             &mut canvas,
@@ -562,6 +726,29 @@ impl Panel {
     }
 }
 
+/// Shorten `value` to fit `available` pixels, with an ellipsis.
+///
+/// The panel measures in device pixels, so this measures as it goes rather than
+/// assuming a character width: a proportional font has no such thing.
+fn ellipsize(text: &TextEngine, value: &str, px: f32, available: f32) -> String {
+    if text.measure(value, px).0 <= available {
+        return value.to_string();
+    }
+    let ellipsis = "…";
+    let ellipsis_width = text.measure(ellipsis, px).0;
+    let mut out = String::new();
+    for ch in value.chars() {
+        let mut candidate = out.clone();
+        candidate.push(ch);
+        if text.measure(&candidate, px).0 + ellipsis_width > available {
+            break;
+        }
+        out = candidate;
+    }
+    out.push_str(ellipsis);
+    out
+}
+
 /// The target a row's action addresses.
 fn target_of(row: &PanelRow) -> PanelTarget {
     match &row.action {
@@ -579,9 +766,18 @@ fn measure(metrics: &crate::theme::Panel, rows: &[PanelRow], scale: f64) -> (u16
     let separator = metrics.separator_height * scale;
     let padding = metrics.vertical_padding * scale;
 
+    let heading = metrics.heading_height * scale;
     let content: f64 = rows
         .iter()
-        .map(|row| if row.separator { separator } else { row_height })
+        .map(|row| {
+            if row.separator {
+                separator
+            } else if row.heading {
+                heading
+            } else {
+                row_height
+            }
+        })
         .sum();
     let height = (header + content + 2.0 * padding).round().max(1.0) as u16;
     let width = (metrics.width * scale)
@@ -615,13 +811,22 @@ mod tests {
     /// Build a panel without a window, so `draw` can be exercised without an X
     /// server. The geometry is what `open` would have computed.
     fn headless(rows: Vec<PanelRow>, title: &str) -> Panel {
-        let (width, height) = measure(&metrics(), &rows, 1.0);
+        headless_with(&metrics(), rows, title, 1.0)
+    }
+
+    fn headless_with(
+        metrics: &crate::theme::Panel,
+        rows: Vec<PanelRow>,
+        title: &str,
+        scale: f64,
+    ) -> Panel {
+        let (width, height) = measure(metrics, &rows, scale);
         Panel {
             window: 0,
             title: title.to_string(),
             rows,
             geometry: (0, 0, width, height),
-            scale: 1.0,
+            scale,
             radius: 12,
             slots: Vec::new(),
             drag: None,
@@ -629,13 +834,15 @@ mod tests {
             last_uploaded: None,
             dirty: true,
             kind: "test",
+            max_volume: metrics.max_volume.clamp(1.0, 150.0) as u8,
         }
     }
 
-    fn sound_rows() -> Vec<PanelRow> {
+    pub(super) fn sound_rows() -> Vec<PanelRow> {
         vec![
+            PanelRow::heading("Outputs"),
             PanelRow::slider(
-                "Built-in Audio Analog Stereo (default)",
+                "Starship/Matisse HD Audio Controller Analog Stereo (default)",
                 65,
                 PanelAction::SetVolume {
                     target: PanelTarget::Sink(0),
@@ -644,7 +851,7 @@ mod tests {
             )
             .with_selected(true),
             PanelRow::slider(
-                "HDMI Audio",
+                "Navi 48 HDMI/DP Audio Controller Digital Stereo (HDMI 2)",
                 20,
                 PanelAction::SetVolume {
                     target: PanelTarget::Sink(1),
@@ -652,9 +859,9 @@ mod tests {
                 },
             )
             .with_off(true),
-            PanelRow::separator(),
+            PanelRow::heading("Applications"),
             PanelRow::slider(
-                "Firefox",
+                "ViberPC",
                 100,
                 PanelAction::SetVolume {
                     target: PanelTarget::Stream(12),
@@ -662,7 +869,7 @@ mod tests {
                 },
             ),
             PanelRow::slider(
-                "mpv",
+                "Trivalent",
                 50,
                 PanelAction::SetVolume {
                     target: PanelTarget::Stream(13),
@@ -670,6 +877,18 @@ mod tests {
                 },
             ),
         ]
+    }
+
+    /// The first slider row's index and slot, so a test does not have to assume
+    /// a row number: headings and gaps come before it.
+    fn first_slider(panel: &Panel) -> (usize, Slot) {
+        panel
+            .slots
+            .iter()
+            .enumerate()
+            .find(|(index, _)| panel.rows[*index].slider.is_some())
+            .map(|(index, slot)| (index, *slot))
+            .expect("a slider row")
     }
 
     #[test]
@@ -772,13 +991,15 @@ mod tests {
         let mut panel = headless(sound_rows(), "Sound");
         panel.draw(&mut theme, &text);
 
-        let slot = panel.slots[0];
+        let (_, slot) = first_slider(&panel);
         let (start, width) = slot.track.expect("the row has a track");
         let y = slot.top + slot.height / 2;
 
+        // The far right is the panel's ceiling, which is 100% by default: a
+        // slider must not be able to blow a speaker by accident.
         let full = panel.press(start + width, y).expect("an action");
         match full {
-            PanelAction::SetVolume { volume, .. } => assert_eq!(volume, 150),
+            PanelAction::SetVolume { volume, .. } => assert_eq!(volume, 100),
             other => panic!("expected a volume action, got {other:?}"),
         }
         panel.release();
@@ -793,10 +1014,45 @@ mod tests {
         let half = panel.press(start + width / 2, y).expect("an action");
         match half {
             PanelAction::SetVolume { volume, .. } => assert!(
-                (70..=80).contains(&volume),
-                "half the track is about 75%, got {volume}"
+                (47..=53).contains(&volume),
+                "half the track is about 50% of 100, got {volume}"
             ),
             other => panic!("expected a volume action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_volume_ceiling_is_configurable_and_defaults_to_unity() {
+        // Default: unity gain, so the slider cannot overdrive by accident.
+        let mut theme = theme();
+        let text = text();
+        let mut panel = headless(sound_rows(), "Sound");
+        panel.draw(&mut theme, &text);
+        assert_eq!(panel.max_volume, 100, "the default ceiling is 100%");
+
+        let (_, slot) = first_slider(&panel);
+        let (start, width) = slot.track.expect("a track");
+        let y = slot.top + slot.height / 2;
+        match panel.press(start + width, y) {
+            Some(PanelAction::SetVolume { volume, .. }) => assert_eq!(volume, 100),
+            other => panic!("expected 100, got {other:?}"),
+        }
+        panel.release();
+
+        // A theme that wants overdrive says so, and the slider reaches 150.
+        let allowed = crate::theme::Panel {
+            max_volume: 150.0,
+            ..crate::theme::Panel::default()
+        };
+        let mut panel = headless_with(&allowed, sound_rows(), "Sound", 1.0);
+        panel.draw(&mut theme, &text);
+        assert_eq!(panel.max_volume, 150);
+        let (_, slot) = first_slider(&panel);
+        let (start, width) = slot.track.expect("a track");
+        let y = slot.top + slot.height / 2;
+        match panel.press(start + width, y) {
+            Some(PanelAction::SetVolume { volume, .. }) => assert_eq!(volume, 150),
+            other => panic!("expected 150, got {other:?}"),
         }
     }
 
@@ -807,7 +1063,7 @@ mod tests {
         let mut panel = headless(sound_rows(), "Sound");
         panel.draw(&mut theme, &text);
 
-        let slot = panel.slots[0];
+        let (_, slot) = first_slider(&panel);
         let (start, width) = slot.track.expect("a track");
         let y = slot.top + slot.height / 2;
 
@@ -836,6 +1092,251 @@ mod tests {
         );
     }
 
+    /// The selection highlight, isolated by diffing a panel with a selected row
+    /// against the same panel without one.
+    fn selection_region(selected: bool) -> (u16, u16, Vec<bool>) {
+        let mut theme = theme();
+        let text = text();
+        let mut rows = vec![PanelRow::slider(
+            "Speakers",
+            50,
+            PanelAction::SetVolume {
+                target: PanelTarget::Sink(0),
+                volume: 50,
+            },
+        )];
+        if selected {
+            rows[0] = rows[0].clone().with_selected(true);
+        }
+        let mut panel = headless(rows, "Sound");
+        let raster = panel.draw(&mut theme, &text);
+        let plain = {
+            let mut other = headless(
+                vec![PanelRow::slider(
+                    "Speakers",
+                    50,
+                    PanelAction::SetVolume {
+                        target: PanelTarget::Sink(0),
+                        volume: 50,
+                    },
+                )],
+                "Sound",
+            );
+            other.draw(&mut theme, &text)
+        };
+        let mask = raster
+            .data
+            .chunks_exact(4)
+            .zip(plain.data.chunks_exact(4))
+            .map(|(a, b)| a != b)
+            .collect();
+        (raster.width, raster.height, mask)
+    }
+
+    #[test]
+    fn the_selection_highlight_is_a_rounded_rectangle_not_an_ellipse() {
+        let (width, height, mask) = selection_region(true);
+        let w = usize::from(width);
+        let at = |x: usize, y: usize| mask[y * w + x];
+
+        // Rows of the mask that contain any selection, and their extent.
+        let mut bands: Vec<(usize, usize, usize)> = Vec::new();
+        for y in 0..usize::from(height) {
+            let xs: Vec<usize> = (0..w).filter(|x| at(*x, y)).collect();
+            if xs.len() > 20 {
+                bands.push((y, xs[0], *xs.last().unwrap()));
+            }
+        }
+        assert!(!bands.is_empty(), "no selection was drawn");
+
+        let (first_y, first_left, first_right) = bands[0];
+        let (last_y, last_left, _) = *bands.last().unwrap();
+        let (_, mid_left, mid_right) = bands[bands.len() / 2];
+
+        // A wide pill: the middle rows run edge to edge, and the corners are
+        // cut by a small radius. An ellipse would narrow steadily from the
+        // middle to the top and bottom instead.
+        let mid_span = mid_right - mid_left;
+        let top_span = first_right - first_left;
+        assert!(
+            mid_span > 200,
+            "the highlight spans the row, got {mid_span}px"
+        );
+        // The first row of a rounded rect is already most of the width (only
+        // the corner radius is missing); an ellipse's first row is a sliver.
+        assert!(
+            top_span * 100 >= mid_span * 90,
+            "the top edge is nearly full width ({top_span} vs {mid_span}), so \
+             the shape is a rounded rectangle rather than an ellipse"
+        );
+        // And it is genuinely rounded: the corners are missing pixels.
+        assert!(
+            first_left > 0 || last_left > 0,
+            "the corners are cut, so it is not a plain rectangle"
+        );
+        // Height matches the row, not the whole panel.
+        assert!(
+            (last_y - first_y) < usize::from(height) / 2,
+            "the highlight is one row tall"
+        );
+    }
+
+    #[test]
+    fn a_long_label_is_ellipsised_and_stays_out_of_the_slider() {
+        let mut theme = theme();
+        let text = text();
+        let long = "Starship/Matisse HD Audio Controller Analog Stereo (default)";
+        let rows = vec![PanelRow::slider(
+            long,
+            50,
+            PanelAction::SetVolume {
+                target: PanelTarget::Sink(0),
+                volume: 50,
+            },
+        )];
+        let mut panel = headless(rows, "Sound");
+        panel.draw(&mut theme, &text);
+
+        let (_, slot) = first_slider(&panel);
+        let (track_start, _) = slot.track.expect("a track");
+
+        // The label column never reaches the slider.
+        let label_px = crate::theme::Panel::default().label_font_size as f32;
+        let share = crate::theme::Panel::default().label_share;
+        let content = f64::from(panel.geometry.2) - 2.0 * crate::theme::Panel::default().padding;
+        let limit = (content * share) as f32;
+        assert!(
+            track_start as f32 > limit,
+            "the slider starts past the label column ({track_start} > {limit})"
+        );
+
+        // And the text that is drawn really is shortened.
+        let shortened = ellipsize(&text, long, label_px, limit);
+        assert!(shortened.ends_with('…'), "a long label is ellipsised");
+        assert!(shortened.len() < long.len());
+    }
+
+    #[test]
+    fn the_knob_never_reaches_the_value_column() {
+        let mut theme = theme();
+        let text = text();
+        let rows = vec![PanelRow::slider(
+            "Speakers",
+            150,
+            PanelAction::SetVolume {
+                target: PanelTarget::Sink(0),
+                volume: 150,
+            },
+        )];
+        let mut panel = headless(rows, "Sound");
+        panel.draw(&mut theme, &text);
+
+        let (_, slot) = first_slider(&panel);
+        let (start, width) = slot.track.expect("a track");
+        let knob = (crate::theme::Panel::default().knob_radius * panel.scale) as i32;
+        let value_width = crate::theme::Panel::default().value_width as i32;
+        let padding = crate::theme::Panel::default().padding as i32;
+        let value_left = i32::from(panel.geometry.2) - padding - value_width;
+
+        // At full volume the knob's right edge is still left of the value text.
+        assert!(
+            start + width + knob <= value_left,
+            "knob at {}+{}+{} overlaps the value column starting at {}",
+            start,
+            width,
+            knob,
+            value_left
+        );
+    }
+
+    /// Render the panel with a theme derived from the shipped one.
+    fn render_with(
+        metrics: Option<crate::theme::MetricsPatch>,
+        paint: Option<crate::theme::PaintConfig>,
+    ) -> Raster {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("themes/maverick");
+        let config = crate::theme::ThemeConfig {
+            name: dir.display().to_string(),
+            metrics: metrics.unwrap_or_default(),
+            paint: paint.unwrap_or_default(),
+            ..crate::theme::ThemeConfig::default()
+        };
+        let mut theme = Theme::load(&config, 12, true).expect("theme");
+        let text = text();
+        let mut panel = headless_with(&theme.metrics.panel, sound_rows(), "Sound", 1.0);
+        panel.draw(&mut theme, &text)
+    }
+
+    fn differing_pixels(a: &Raster, b: &Raster) -> usize {
+        a.data
+            .chunks_exact(4)
+            .zip(b.data.chunks_exact(4))
+            .filter(|(x, y)| x != y)
+            .count()
+    }
+
+    #[test]
+    fn the_panel_follows_the_themes_metrics() {
+        // Row height and padding are the panel's own metrics; changing them has
+        // to change the picture, or the panel is not themed at all.
+        let base = render_with(None, None);
+        let taller = render_with(
+            Some(crate::theme::MetricsPatch {
+                panel: crate::theme::PanelPatch {
+                    row_height: Some(44.0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            None,
+        );
+        assert_ne!(
+            base.height, taller.height,
+            "a taller row makes a taller panel"
+        );
+        assert!(
+            differing_pixels(&base, &taller) > 0,
+            "the taller row changed nothing on screen"
+        );
+    }
+
+    #[test]
+    fn the_panel_follows_the_themes_slider_paints() {
+        // A slider is a paint like every other surface: a colour, a gradient or
+        // an asset. A different fill colour must reach the pixels.
+        use crate::theme::{PaintConfig, PaintSpec};
+        let base = render_with(None, None);
+        let recoloured = render_with(
+            None,
+            Some(PaintConfig {
+                slider_fill: Some(PaintSpec::Colour("#ff0000".into())),
+                slider_knob: Some(PaintSpec::Colour("#00ff00".into())),
+                ..Default::default()
+            }),
+        );
+        let changed = differing_pixels(&base, &recoloured);
+        assert!(changed > 100, "the slider paints changed {changed} px");
+    }
+
+    #[test]
+    fn the_panel_follows_the_themes_palette() {
+        let base = render_with(None, None);
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("themes/maverick");
+        let config = crate::theme::ThemeConfig {
+            name: dir.display().to_string(),
+            accent: Some("#ff0000".into()),
+            ..crate::theme::ThemeConfig::default()
+        };
+        let mut theme = Theme::load(&config, 12, true).expect("theme");
+        let text = text();
+        let mut panel = headless(sound_rows(), "Sound");
+        let recoloured = panel.draw(&mut theme, &text);
+        assert!(
+            differing_pixels(&base, &recoloured) > 100,
+            "the accent colour reached the panel"
+        );
+    }
+
     #[test]
     fn set_rows_only_dirties_when_something_changed() {
         let mut theme = theme();
@@ -849,7 +1350,7 @@ mod tests {
         assert!(!panel.dirty, "identical rows are not a change");
 
         let mut changed = sound_rows();
-        changed[0].value = "10%".into();
+        changed[1].value = "10%".into();
         panel.set_rows(changed);
         assert!(panel.dirty, "a changed row is");
     }
@@ -864,6 +1365,15 @@ mod visual {
     #[test]
     #[ignore]
     fn dump_a_sound_panel() {
+        dump(
+            std::env::var("PANEL_SCALE")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1.0),
+        );
+    }
+
+    fn dump(scale: f64) {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("themes/maverick");
         let config = crate::theme::ThemeConfig {
             name: dir.display().to_string(),
@@ -872,60 +1382,48 @@ mod visual {
         let mut theme = Theme::load(&config, 12, true).expect("theme");
         let text = TextEngine::new("").expect("font");
 
-        let rows = vec![
-            PanelRow::slider(
-                "Built-in Audio Analog Stereo (default)",
-                65,
-                PanelAction::SetVolume {
-                    target: PanelTarget::Sink(0),
-                    volume: 65,
-                },
-            )
-            .with_selected(true),
-            PanelRow::slider(
-                "HDMI Audio",
-                20,
-                PanelAction::SetVolume {
-                    target: PanelTarget::Sink(1),
-                    volume: 20,
-                },
-            )
-            .with_off(true),
-            PanelRow::separator(),
-            PanelRow::slider(
-                "Firefox",
-                100,
-                PanelAction::SetVolume {
-                    target: PanelTarget::Stream(12),
-                    volume: 100,
-                },
-            ),
-            PanelRow::slider(
-                "mpv",
-                50,
-                PanelAction::SetVolume {
-                    target: PanelTarget::Stream(13),
-                    volume: 50,
-                },
-            ),
-        ];
+        // The same rows the real sound panel builds, so the picture cannot
+        // drift from what ships.
+        let rows = super::tests::sound_rows();
         let metrics = crate::theme::Panel::default();
-        let (width, height) = measure(&metrics, &rows, 1.0);
+        let (width, height) = measure(&metrics, &rows, scale);
         let mut panel = Panel {
             window: 0,
             title: "Sound (pactl)".into(),
             rows,
             geometry: (0, 0, width, height),
-            scale: 1.0,
-            radius: 12,
+            scale,
+            radius: (12.0 * scale).round() as u16,
             slots: Vec::new(),
             drag: None,
             hover: Some(3),
             last_uploaded: None,
             dirty: true,
             kind: "sound",
+            max_volume: metrics.max_volume.clamp(1.0, 150.0) as u8,
         };
         let raster = panel.draw(&mut theme, &text);
+
+        // Report the structure, so a layout change can be checked without
+        // reading pixels.
+        for (index, (row, slot)) in panel.rows.iter().zip(&panel.slots).enumerate() {
+            let kind = if row.heading {
+                "heading"
+            } else if row.separator {
+                "gap"
+            } else if row.slider.is_some() {
+                "slider"
+            } else {
+                "row"
+            };
+            eprintln!(
+                "  [{index}] {kind:<8} y={:>3}..{:>3} track={:?} label={:?}",
+                slot.top,
+                slot.top + slot.height,
+                slot.track,
+                row.label
+            );
+        }
 
         let path =
             std::env::var("PANEL_PNG").unwrap_or_else(|_| "/tmp/maverick-panel.png".to_string());

@@ -916,8 +916,11 @@ impl Bar {
             _ => return Ok(()),
         };
         let radius = self.radius_popup;
+        // The panel's ceiling comes from the monitor, so the slider cannot ask
+        // for more than the backend will allow.
+        let ceiling = wm.sound.as_ref().map(|host| host.ceiling()).unwrap_or(100);
         match crate::panel::Panel::open(
-            &wm.x11, &wm.theme, &wm.text, kind, title, rows, anchor, self.scale, radius,
+            &wm.x11, &wm.theme, &wm.text, kind, title, rows, anchor, self.scale, radius, ceiling,
         ) {
             Ok(panel) => {
                 self.panel = Some(panel);
@@ -1062,7 +1065,7 @@ impl Bar {
             );
         }
 
-        let mut rows = Vec::new();
+        let mut rows = vec![crate::panel::PanelRow::heading("Outputs")];
         for sink in &state.sinks {
             let label = if sink.default {
                 format!("{} (default)", sink.description)
@@ -1087,7 +1090,7 @@ impl Bar {
         }
 
         if !state.streams.is_empty() {
-            rows.push(PanelRow::separator());
+            rows.push(PanelRow::heading("Applications"));
             for stream in &state.streams {
                 let mut row = PanelRow::slider(
                     stream.app.clone(),
@@ -1121,6 +1124,9 @@ impl Bar {
         let state = host.state();
 
         let mut rows = Vec::new();
+        if state.wifi || state.ethernet {
+            rows.push(PanelRow::heading("Interfaces"));
+        }
         if state.wifi {
             let ssid = state.ssid.clone().unwrap_or_else(|| {
                 if state.wifi_connected {
