@@ -6,9 +6,11 @@
 
 pub mod cursor;
 pub mod display;
+pub mod metrics;
 pub mod shape;
 pub mod text;
 pub mod theme;
 pub mod wallpaper;
 
+pub use metrics::Metrics;
 pub use theme::ThemeConfig;

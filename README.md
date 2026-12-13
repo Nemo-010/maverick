@@ -181,18 +181,47 @@ exactly one place to copy from when customising.
 
 ## Theme
 
-Vector only. Each theme directory contains SVG assets and an optional
-`theme.toml` palette. The selected theme's palette supplies the colors by
-default; explicit `[theme]` color values override it. Point `[theme] name` at a
-directory with the same asset names to replace it. Colors are `#rrggbb` or
-`#rrggbbaa`.
+Vector only. A theme directory holds SVG assets and a `theme.toml` that
+describes the whole look: a palette, the sizes and proportions of every surface,
+and the timings of every animation. Nothing about the look is fixed in the
+drawing code, and the built-in values are the shipped theme, so a configuration
+that says nothing renders exactly like one that writes every default out. Point
+`[theme] name` at a directory with the same asset names to replace the theme.
 
-The palette keys are `bar_background`, `bar_foreground`, `menu_background`,
-`menu_foreground`, `accent`, `border`, `hover_background`, `indicator`,
-`indicator_inactive`, `selection`, and `background_opacity` under `[colors]`;
-see [`themes/maverick/theme.toml`](themes/maverick/theme.toml) for the shipped
-palette. If the newer state colours are omitted they follow the foreground or
-accent they belong to, so an older theme keeps working.
+[`docs/THEME.md`](docs/THEME.md) is the full map: every painted surface, every
+colour, every size and every animation, with the defaults. In short:
+
+- **Colours** are `#rrggbb` or `#rrggbbaa`. The palette keys are
+  `bar_background`, `bar_foreground`, `menu_background`, `menu_foreground`,
+  `accent`, `border`, `hover_background`, `indicator`, `indicator_inactive`,
+  `selection` and `background_opacity`, plus the secondary text and rim colours
+  that derive from them when a theme omits them, so an older theme keeps
+  working. Values come from the theme's `[colors]`, overridden by the user's
+  `[theme]`.
+- **Surfaces** can be painted with a colour, a gradient or an SVG from the theme
+  directory: `hover = { from = "#4c9aff", to = "#2a6fd0", angle = 90 }`, or
+  `placeholder = { asset = "placeholder" }`. An asset is rasterised to the
+  element's own box, so one SVG is correct at any size. `[theme.paint]` sets
+  them for the bar, the menus, the title strips, the hover pill, the selection
+  pill, the placeholder tile, today's date, the indicators, the scrollbar, the
+  title buttons, the start logo and the pin.
+- **Shape** is one curve plus a radius per surface. `roundness` is the
+  superellipse exponent every rounded corner is drawn *and* clipped with,
+  `[metrics.radii]` gives the bar, the launcher, the calendar, cascade levels,
+  the window picker and window frames independent radii (an absent one follows
+  `[decorations] corner_radius`, so an existing configuration looks unchanged),
+  and `icon_radius` cuts a corner into application icons — launcher rows, dock
+  and tray items — without touching symbolic glyphs.
+- **Sizes** are logical pixels multiplied by the output scale, grouped under
+  `[metrics.bar]`, `[metrics.launcher]`, `[metrics.calendar]`, `[metrics.popup]`,
+  `[metrics.dock]`, `[metrics.frame]`, `[metrics.placeholder]` and
+  `[metrics.thumbnail]`. The user's `[theme.metrics]` overrides individual keys.
+- **Animations** are the press pulse plus the open, close, maximise and focus
+  rings, each with its own duration, thickness and fade, under
+  `[theme.animation]` / the theme's `[animation]`.
+
+Unknown keys are rejected everywhere, so a misspelt metric is an error rather
+than a setting that does nothing.
 
 Shapes and geometry belong to the SVGs; colours a user may want to change belong
 to the palette. Assets keep valid default colours so they also render in a
@@ -204,13 +233,6 @@ carrying classes such as `mv-fill-accent`, `mv-fill-bar-bg`,
 can use those classes or,
 for compatibility, token placeholders such as `fill="{{accent}}"`; a palette
 override recolours either form without editing the artwork.
-
-The hover pill and running/focused squircle also have optional shape overrides:
-put `hover.svg`, `indicator.svg`, or `indicator-inactive.svg` in the theme
-directory. When present they are stretched to the target box; when absent the
-WM uses its built-in rounded shape with the palette colours. Use
-`mv-fill-hover`, `mv-fill-indicator`, and `mv-fill-indicator-inactive` in those
-assets so the palette still controls them.
 
 Translucency is drawn by the WM only when a compositor owns `_NET_WM_CM_S0`.
 Without one, translucent colours are flattened to opaque: an alpha channel with

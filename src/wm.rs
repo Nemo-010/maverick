@@ -62,8 +62,6 @@ pub struct Workspace {
     pub mode: LayoutMode,
 }
 
-const WINDOW_PULSE: Duration = Duration::from_millis(180);
-
 #[derive(Clone, Copy)]
 struct WindowPulse {
     window: Window,
@@ -600,7 +598,7 @@ impl Wm {
 
             if decor_animating && frame_due {
                 if let Some((window, _, started)) = self.decor_flash {
-                    if started.elapsed() < Duration::from_millis(360) {
+                    if started.elapsed() < self.theme.animations.flash_duration() {
                         self.redraw_decoration(window);
                     } else {
                         self.decor_flash = None;
@@ -693,9 +691,9 @@ impl Wm {
             // next clock tick; otherwise the fallback above only fires after the
             // one-second poll timeout, which is the stall it exists to avoid.
             let waiting_sync = self.sync.values().any(|state| state.waiting);
-            let decor_animating = self
-                .decor_flash
-                .is_some_and(|(_, _, started)| started.elapsed() < Duration::from_millis(360));
+            let decor_animating = self.decor_flash.is_some_and(|(_, _, started)| {
+                started.elapsed() < self.theme.animations.flash_duration()
+            });
             let redrawing = self.bars.iter().any(Bar::animation_active)
                 || self.docks.iter().any(Dock::animation_active)
                 || decor_animating
@@ -1409,9 +1407,9 @@ impl Wm {
             window,
             started: Instant::now(),
             duration: if maximize {
-                Duration::from_millis(260)
+                crate::theme::Animations::ring_duration(&self.theme.animations.maximize)
             } else {
-                WINDOW_PULSE
+                crate::theme::Animations::ring_duration(&self.theme.animations.open)
             },
             maximize,
         });
@@ -1427,7 +1425,7 @@ impl Wm {
         self.window_pulses.push(WindowPulse {
             window,
             started: Instant::now(),
-            duration: Duration::from_millis(140),
+            duration: crate::theme::Animations::ring_duration(&self.theme.animations.focus),
             maximize: false,
         });
         self.redraw_decoration(window);
@@ -1488,32 +1486,23 @@ impl Wm {
         if width == 0 || height == 0 {
             return;
         }
-        let metrics = self.metrics().scaled(scale);
-        let radius = if metrics.radius == 0 {
-            (9.0 * scale).round().max(4.0) as u16
-        } else {
-            metrics.radius
+        let radius = self.theme.radius_frame(scale);
+        let animations = self.theme.animations;
+        let ring = match kind {
+            GhostKind::Close => animations.close,
+            GhostKind::Open => animations.open,
+            GhostKind::Maximize => animations.maximize,
         };
-        let (base_thickness, max_inset, duration, name) = match kind {
-            GhostKind::Close => (
-                (2.0 * scale).round().max(1.0) as u16,
-                (6.0 * scale).round().max(1.0) as u16,
-                Duration::from_millis(190),
-                "maverick close ghost",
-            ),
-            GhostKind::Open => (
-                (3.0 * scale).round().max(1.0) as u16,
-                0,
-                WINDOW_PULSE,
-                "maverick open pulse",
-            ),
-            GhostKind::Maximize => (
-                (2.0 * scale).round().max(1.0) as u16,
-                (5.0 * scale).round().max(1.0) as u16,
-                Duration::from_millis(260),
-                "maverick maximize pulse",
-            ),
-        };
+        let (base_thickness, max_inset, duration, name) = (
+            (ring.thickness * scale).round().max(1.0) as u16,
+            (ring.inset * scale).round() as u16,
+            crate::theme::Animations::ring_duration(&ring),
+            match kind {
+                GhostKind::Close => "maverick close ghost",
+                GhostKind::Open => "maverick open pulse",
+                GhostKind::Maximize => "maverick maximize pulse",
+            },
+        );
         // Maximise arrives as one EWMH message per axis. The first may start a
         // pulse around the vertically maximised rectangle before the second
         // has resized the other axis; drop the older ring for the same window
@@ -1563,6 +1552,7 @@ impl Wm {
             radius,
             initial_inset,
             base_thickness,
+            self.theme.roundness(),
         ) {
             tracing::warn!(%err, "cannot shape close ghost");
             let _ = self.x11.conn.destroy_window(window);
@@ -1628,6 +1618,7 @@ impl Wm {
                 ghost.radius,
                 inset,
                 thickness,
+                self.theme.roundness(),
             ) {
                 tracing::warn!(%err, "cannot update close ghost");
                 let _ = self.x11.conn.destroy_window(ghost.window);
@@ -2594,7 +2585,9 @@ impl Wm {
             metrics.frame_size(self.clients[index].width, self.clients[index].height);
 
         let show_title = self.config.decorations.show_title;
-        let font_size = (self.config.bar.font_size * 1.15).max(8.0);
+        let frame_metrics = self.theme.metrics.frame;
+        let font_size = (self.config.bar.font_size * frame_metrics.title_font_scale as f32)
+            .max(frame_metrics.title_min_font_size as f32);
         let flash = self
             .decor_flash
             .filter(|(target, _, _)| *target == window)

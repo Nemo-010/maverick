@@ -5,10 +5,38 @@ use x11rb::connection::Connection;
 use x11rb::protocol::shape::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{ClipOrdering, Rectangle, Window};
 
-/// The Meego launcher icon uses this superellipse exponent. The old value of
-/// four had visibly square shoulders; 2.65 is the fitted value from the
-/// Inkscape reference and reads as the same family of curve.
-pub const SQUIRCLE_EXPONENT: f64 = 2.65;
+/// The superellipse exponent that decides how a rounded corner reads.
+///
+/// `|x|^n + |y|^n = 1`: 2.0 is a plain ellipse, 2.65 is the Meego/N9 launcher
+/// curve fitted from the Inkscape reference, and higher values push the
+/// shoulders towards a right angle. Every rounded corner uses one value — the
+/// X shape clip that cuts a window and the drawn outline that sits on it — so a
+/// theme can change the character of the corners without the clip and the
+/// artwork disagreeing at the seam.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Roundness(pub f64);
+
+impl Roundness {
+    /// The fitted Meego/N9 curve: the default, and what the shipped theme uses.
+    pub const MEEGO: Roundness = Roundness(2.65);
+
+    /// Exponents below an ellipse or absurdly high are not curves any more.
+    pub fn clamped(self) -> f64 {
+        self.0.clamp(1.5, 12.0)
+    }
+}
+
+impl Default for Roundness {
+    fn default() -> Self {
+        Self::MEEGO
+    }
+}
+
+impl From<f64> for Roundness {
+    fn from(exponent: f64) -> Self {
+        Self(exponent)
+    }
+}
 
 /// Per-corner radii, in device pixels. Zero means a square corner.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -81,15 +109,6 @@ impl Corners {
     }
 }
 
-/// The outer corner radius for an attached menu or popup. The Meego reference
-/// is rounder than a conventional 6-8 px card without turning the whole menu
-/// into a capsule.
-pub fn attached_radius(width: u16, height: u16, scale: f64) -> u16 {
-    let proportional = (f64::from(width.min(height)) * 0.14).round();
-    let minimum = (18.0 * scale).round();
-    proportional.max(minimum).max(1.0) as u16
-}
-
 /// Clip `window` to a rectangle with per-corner superellipse corners.
 pub fn squircle_window<C: Connection>(
     conn: &C,
@@ -97,6 +116,7 @@ pub fn squircle_window<C: Connection>(
     width: u16,
     height: u16,
     corners: Corners,
+    roundness: Roundness,
 ) -> Result<()> {
     if width == 0 || height == 0 {
         return Ok(());
@@ -122,9 +142,16 @@ pub fn squircle_window<C: Connection>(
         for y in 0..h {
             let top_edge = y;
             let bottom_edge = h - 1 - y;
-            let left = corner_inset(top_edge, top_left).max(corner_inset(bottom_edge, bottom_left));
-            let right =
-                corner_inset(top_edge, top_right).max(corner_inset(bottom_edge, bottom_right));
+            let left = corner_inset(top_edge, top_left, roundness).max(corner_inset(
+                bottom_edge,
+                bottom_left,
+                roundness,
+            ));
+            let right = corner_inset(top_edge, top_right, roundness).max(corner_inset(
+                bottom_edge,
+                bottom_right,
+                roundness,
+            ));
             let width = w.saturating_sub(left + right);
             if width > 0 {
                 rectangles.push(Rectangle {
@@ -161,6 +188,7 @@ pub fn squircle_window<C: Connection>(
 
 /// Clip a window to a ring just inside its squircle contour. Used by the
 /// close ghost that survives after the real frame has gone.
+#[allow(clippy::too_many_arguments)]
 pub fn squircle_ring<C: Connection>(
     conn: &C,
     window: Window,
@@ -169,6 +197,7 @@ pub fn squircle_ring<C: Connection>(
     radius: u16,
     inset: u16,
     thickness: u16,
+    roundness: Roundness,
 ) -> Result<()> {
     if width == 0 || height == 0 || thickness == 0 {
         return Ok(());
@@ -181,10 +210,10 @@ pub fn squircle_ring<C: Connection>(
     let mut rectangles = Vec::with_capacity(usize::from(height) * 2);
 
     for y in 0..h {
-        let Some((outer_left, outer_right)) = span(y, w, h, outer, radius) else {
+        let Some((outer_left, outer_right)) = span(y, w, h, outer, radius, roundness) else {
             continue;
         };
-        if let Some((inner_left, inner_right)) = span(y, w, h, inner, radius) {
+        if let Some((inner_left, inner_right)) = span(y, w, h, inner, radius, roundness) {
             if inner_left > outer_left {
                 rectangles.push(Rectangle {
                     x: outer_left as i16,
@@ -247,12 +276,19 @@ pub fn ignore_input<C: Connection>(conn: &C, window: Window) -> Result<()> {
     Ok(())
 }
 
-fn span(y: u32, width: u32, height: u32, inset: u32, radius: u32) -> Option<(u32, u32)> {
+fn span(
+    y: u32,
+    width: u32,
+    height: u32,
+    inset: u32,
+    radius: u32,
+    roundness: Roundness,
+) -> Option<(u32, u32)> {
     if inset * 2 >= height || y < inset || y >= height - inset {
         return None;
     }
     let edge = (y - inset).min(height - inset - 1 - y);
-    let corner = corner_inset(edge, radius);
+    let corner = corner_inset(edge, radius, roundness);
     let left = inset + corner;
     let right = width.saturating_sub(inset + corner);
     (right > left).then_some((left, right))
@@ -265,16 +301,17 @@ pub fn squircle_corners<C: Connection>(
     width: u16,
     height: u16,
     radius: u16,
+    roundness: Roundness,
 ) -> Result<()> {
-    squircle_window(conn, window, width, height, Corners::all(radius))
+    squircle_window(conn, window, width, height, Corners::all(radius), roundness)
 }
 
-fn corner_inset(edge: u32, radius: u32) -> u32 {
+fn corner_inset(edge: u32, radius: u32, roundness: Roundness) -> u32 {
     if radius == 0 || edge >= radius {
         return 0;
     }
+    let n = roundness.clamped();
     let radius_f = f64::from(radius);
     let q = f64::from(radius - edge) / radius_f;
-    (radius_f * (1.0 - (1.0 - q.powf(SQUIRCLE_EXPONENT)).powf(1.0 / SQUIRCLE_EXPONENT))).round()
-        as u32
+    (radius_f * (1.0 - (1.0 - q.powf(n)).powf(1.0 / n))).round() as u32
 }

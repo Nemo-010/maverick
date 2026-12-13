@@ -16,7 +16,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::Result;
 use resvg::tiny_skia;
@@ -32,16 +32,6 @@ use crate::text::TextEngine;
 use crate::theme::{Raster, Rgba};
 use crate::wm::Wm;
 use crate::x11::X11;
-
-/// Gap between items, in logical pixels. Must match the bar's item gap so a
-/// hover pill fits between two icons instead of covering one.
-const ITEM_GAP: f64 = 8.0;
-/// Empty space the hover pill adds on each side of an item, in logical pixels.
-const HOVER_PADDING: f64 = 4.0;
-/// Space between the icon strip and the dock's left/right edges.
-const DOCK_PADDING: f64 = 12.0;
-/// How long a click pulse lasts, matching the bar.
-const CLICK_FLASH_DURATION: Duration = Duration::from_millis(360);
 
 /// One button in the dock.
 #[derive(Debug, Clone)]
@@ -74,6 +64,9 @@ impl Item {
 
 pub struct Dock {
     window: Window,
+    /// Sizes and timings copied from the theme; refreshed on every tick.
+    metrics: crate::theme::Metrics,
+    animations: crate::theme::Animations,
     /// Which output this dock belongs to: its scale, its edge, its strut.
     output_index: usize,
     height_px: u16,
@@ -151,6 +144,8 @@ impl Dock {
 
         let mut dock = Self {
             window,
+            metrics: wm.theme.metrics,
+            animations: wm.theme.animations,
             output_index,
             height_px,
             icon_px,
@@ -183,8 +178,8 @@ impl Dock {
 
         let count = self.items.len() as u32;
         let icon = u32::from(self.icon_px);
-        let gap = (ITEM_GAP * self.scale).round().max(0.0) as u32;
-        let padding = (DOCK_PADDING * self.scale).round().max(0.0) as u32;
+        let gap = (self.metrics.dock.item_gap * self.scale).round().max(0.0) as u32;
+        let padding = (self.metrics.dock.padding * self.scale).round().max(0.0) as u32;
         let content = if count == 0 {
             1
         } else {
@@ -353,7 +348,7 @@ impl Dock {
 
         let (_, _, width, height) = self.geometry;
         let icon = i32::from(self.icon_px);
-        let gap = (ITEM_GAP * self.scale).round() as i32;
+        let gap = (self.metrics.dock.item_gap * self.scale).round() as i32;
         let count = self.items.len() as i32;
         let total = count * icon + (count - 1).max(0) * gap;
         let vertical = self.position.is_vertical();
@@ -363,7 +358,7 @@ impl Dock {
             (i32::from(width) - total) / 2 + index as i32 * (icon + gap)
         };
 
-        let pad = (HOVER_PADDING * self.scale).round() as i32;
+        let pad = (self.metrics.dock.hover_padding * self.scale).round() as i32;
         let axis_length = i32::from(if vertical { height } else { width });
         let thickness = i32::from(if vertical { width } else { height });
         let cross = (thickness - pad * 2).max(1);
@@ -387,18 +382,19 @@ impl Dock {
     pub fn bar_glyphs(
         &mut self,
         x11: &X11,
+        theme: &crate::theme::Theme,
         text: &TextEngine,
-        accent: Rgba,
         size: u16,
     ) -> Vec<(String, Raster)> {
         let mut out = Vec::with_capacity(self.items.len());
         for index in 0..self.items.len() {
             let item = self.items[index].clone();
-            let raster = match self.item_icon(x11, &item, size) {
+            self.icons.set_rounding(theme);
+            let raster = match self.item_icon(theme, x11, &item, size) {
                 Some(raster) => raster,
                 None => {
                     let initial = first_letter(&item.title);
-                    self.icons.placeholder(size, accent, text, &initial)
+                    self.icons.placeholder(size, theme, text, &initial)
                 }
             };
             out.push((format!("dock-{index}"), raster));
@@ -411,14 +407,20 @@ impl Dock {
     /// override a valid desktop icon makes one app appear with another app's
     /// icon after a dock rebuild. Unmatched windows still use their own icon
     /// first, then fall back to a themed icon by class.
-    fn item_icon(&mut self, x11: &X11, item: &Item, size: u16) -> Option<Raster> {
+    fn item_icon(
+        &mut self,
+        theme: &crate::theme::Theme,
+        x11: &X11,
+        item: &Item,
+        size: u16,
+    ) -> Option<Raster> {
         let themed = item
             .icon
             .as_deref()
-            .and_then(|name| self.icons.themed(name, size));
+            .and_then(|name| self.icons.themed(Some(theme), name, size));
         let window = item
             .window
-            .and_then(|window| self.icons.window_icon(x11, window, size));
+            .and_then(|window| self.icons.window_icon(Some(theme), x11, window, size));
 
         if item.desktop.is_some() {
             themed.or(window)
@@ -660,7 +662,7 @@ impl Dock {
             .map(|client| client.window);
 
         let icon_px = i32::from(self.icon_px);
-        let gap = (ITEM_GAP * self.scale).round() as i32;
+        let gap = (self.metrics.dock.item_gap * self.scale).round() as i32;
         let count = self.items.len() as i32;
 
         let total = count * icon_px + (count - 1).max(0) * gap;
@@ -679,27 +681,46 @@ impl Dock {
         if let Some(index) = self.hover
             && let Some((hx, hy, hw, hh)) = self.hover_rect(index)
         {
-            if let Some(image) = wm
-                .theme
-                .has_asset("hover")
-                .then(|| wm.theme.image("hover", hw, hh))
-                .flatten()
-            {
-                blit(&mut canvas, &image, hx, hy, 1.0);
-            } else {
-                fill_squircle(&mut canvas, hx, hy, hw, hh, wm.theme.hover_background);
+            // The same `hover` paint every other pill uses: a colour, a gradient
+            // or an asset, so a theme cannot be honoured on the bar and ignored
+            // on the dock.
+            let paint = wm.theme.paints.hover.clone();
+            let fallback = wm.theme.hover_background;
+            let bounds = (hx as f32, hy as f32, f32::from(hw), f32::from(hh));
+            match crate::theme::squircle_rect(
+                bounds.0,
+                bounds.1,
+                bounds.2,
+                bounds.3,
+                wm.theme.roundness(),
+            ) {
+                Some(path) => {
+                    wm.theme
+                        .paint_path(&mut canvas, bounds, &path, &paint, fallback, 1.0)
+                }
+                None => wm.theme.paint_rect(
+                    &mut canvas,
+                    bounds.0,
+                    bounds.1,
+                    bounds.2,
+                    bounds.3,
+                    &paint,
+                    fallback,
+                    1.0,
+                ),
             }
         }
 
         for index in 0..self.items.len() {
             let item = self.items[index].clone();
 
-            let raster = match self.item_icon(&wm.x11, &item, self.icon_px) {
+            self.icons.set_rounding(&wm.theme);
+            let raster = match self.item_icon(&wm.theme, &wm.x11, &item, self.icon_px) {
                 Some(raster) => raster,
                 None => {
                     let initial = first_letter(&item.title);
                     self.icons
-                        .placeholder(self.icon_px, wm.theme.accent, &wm.text, &initial)
+                        .placeholder(self.icon_px, &wm.theme, &wm.text, &initial)
                 }
             };
 
@@ -729,6 +750,8 @@ impl Dock {
                     wm.theme.accent,
                     wm.theme.border,
                     wm.theme.bar_foreground,
+                    wm.theme.metrics.dock,
+                    &wm.theme,
                 );
             }
 
@@ -747,15 +770,16 @@ impl Dock {
         let _ = focused;
 
         if let Some(flash) = self.click_flash.as_ref() {
-            let progress =
-                flash.started.elapsed().as_secs_f32() / CLICK_FLASH_DURATION.as_secs_f32();
+            let progress = flash.started.elapsed().as_secs_f32()
+                / self.animations.flash_duration().as_secs_f32();
             if progress < 1.0 {
-                draw_click_flash(
+                crate::theme::draw_click_flash(
                     &mut canvas,
                     flash.point,
                     self.scale,
                     progress,
                     wm.theme.accent,
+                    &wm.theme.animations.flash,
                 );
             }
         }
@@ -804,7 +828,7 @@ impl Dock {
     pub fn animation_active(&self) -> bool {
         self.click_flash
             .as_ref()
-            .is_some_and(|flash| flash.started.elapsed() < CLICK_FLASH_DURATION)
+            .is_some_and(|flash| flash.started.elapsed() < self.animations.flash_duration())
     }
 
     /// Repaint while the pulse is running, and once more to clear it.
@@ -813,6 +837,8 @@ impl Dock {
     /// a pulse then keeps its remaining frames for the next one instead of
     /// uploading the whole dock again for every event that arrives.
     pub fn tick(&mut self, wm: &mut Wm, frame_due: bool) -> Result<()> {
+        self.metrics = wm.theme.metrics;
+        self.animations = wm.theme.animations;
         if self.animation_active() {
             if !frame_due {
                 return Ok(());
@@ -841,6 +867,8 @@ pub fn draw_window_indicators(
     accent: Rgba,
     outline: Rgba,
     foreground: Rgba,
+    m: crate::theme::Dock,
+    theme: &crate::theme::Theme,
 ) {
     if count == 0 || icon <= 0 {
         return;
@@ -848,11 +876,11 @@ pub fn draw_window_indicators(
 
     // Three windows still get three squircles. The plus means four or more,
     // with the exact total shown separately in the icon's upper-right corner.
-    let (dots, plus) = indicator_layout(count);
+    let (dots, plus) = indicator_layout(count, m.overflow);
     let markers = if plus { 3 } else { dots };
     // A 10% dot was visually a circle at HiDPI. A larger square gives the
     // Meego squircle corners room to read, matching the hover surface.
-    let dot = ((icon as f32 * 0.22).round() as i32).max(5);
+    let dot = ((f64::from(icon) * m.indicator_size).round() as i32).max(m.indicator_min as i32);
     let gap = (dot / 2).max(1);
     let colour = if focused { indicator } else { inactive };
 
@@ -862,30 +890,31 @@ pub fn draw_window_indicators(
     // Keep indicators centred left-to-right below each app image. On a
     // vertical dock, they sit in the gap before the next icon.
     let row_y = top + icon + edge / 2;
+    let paint = if focused {
+        &theme.paints.indicator
+    } else {
+        &theme.paints.indicator_inactive
+    };
     for index in 0..dots {
-        fill_squircle(
-            canvas,
-            start_x + index as i32 * (dot + gap),
-            row_y,
-            dot as u16,
-            dot as u16,
-            colour,
+        let x = start_x + index as i32 * (dot + gap);
+        paint_squircle(
+            canvas, theme, paint, x, row_y, dot as u16, dot as u16, colour,
         );
     }
     if plus {
         let centre_x = start_x + 2 * (dot + gap) + dot / 2;
         let centre_y = row_y + dot / 2;
-        draw_plus(canvas, centre_x, centre_y, dot, colour);
+        draw_plus(canvas, centre_x, centre_y, dot, colour, m.plus_divisor);
     }
 
-    if count >= 4 {
+    if count >= m.overflow {
         let label = count.min(99).to_string();
-        let px = (8.0 * scale).max(7.0) as f32;
+        let px = (m.badge_font_size * scale).max(m.badge_min_font_size) as f32;
         let (label_width, label_height) = text.measure(&label, px);
         let label_width = label_width.ceil() as i32;
         let label_height = label_height.ceil() as i32;
-        let padding = (1.0 * scale).round().max(1.0) as i32;
-        let outline_width = (0.5 * scale).round().max(1.0) as i32;
+        let padding = (m.badge_padding * scale).round().max(1.0) as i32;
+        let outline_width = (m.badge_outline * scale).round().max(1.0) as i32;
         let badge_size = label_width
             .max(label_height)
             .saturating_add(2 * (padding + outline_width));
@@ -894,8 +923,10 @@ pub fn draw_window_indicators(
         // straddles the icon edge, like a notification badge, and may overlap
         // the dock hover pill without pushing the running-window markers.
         let badge_y = top - badge_size / 2;
-        fill_squircle(
+        paint_squircle(
             canvas,
+            theme,
+            &theme.paints.placeholder,
             badge_x,
             badge_y,
             badge_size as u16,
@@ -903,8 +934,10 @@ pub fn draw_window_indicators(
             outline,
         );
         let inner_size = badge_size - 2 * outline_width;
-        fill_squircle(
+        paint_squircle(
             canvas,
+            theme,
+            &theme.paints.today,
             badge_x + outline_width,
             badge_y + outline_width,
             inner_size as u16,
@@ -920,22 +953,53 @@ pub fn draw_window_indicators(
             text_x as f32,
             badge_baseline,
             px,
-            foreground.with_alpha(0xff),
+            foreground,
         );
     }
 }
 
-fn indicator_layout(count: usize) -> (usize, bool) {
-    if count >= 4 {
+/// Fill a squircle with a theme paint, falling back to a flat colour.
+#[allow(clippy::too_many_arguments)]
+fn paint_squircle(
+    canvas: &mut Raster,
+    theme: &crate::theme::Theme,
+    paint: &crate::theme::Paint,
+    x: i32,
+    y: i32,
+    width: u16,
+    height: u16,
+    fallback: Rgba,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let bounds = (x as f32, y as f32, f32::from(width), f32::from(height));
+    match crate::theme::squircle_rect(bounds.0, bounds.1, bounds.2, bounds.3, theme.roundness()) {
+        Some(path) => theme.paint_path(canvas, bounds, &path, paint, fallback, 1.0),
+        None => theme.paint_rect(
+            canvas, bounds.0, bounds.1, bounds.2, bounds.3, paint, fallback, 1.0,
+        ),
+    }
+}
+
+fn indicator_layout(count: usize, overflow: usize) -> (usize, bool) {
+    if count >= overflow {
         (2, true)
     } else {
         (count.min(3), false)
     }
 }
 
-fn draw_plus(canvas: &mut Raster, centre_x: i32, centre_y: i32, size: i32, colour: Rgba) {
+fn draw_plus(
+    canvas: &mut Raster,
+    centre_x: i32,
+    centre_y: i32,
+    size: i32,
+    colour: Rgba,
+    divisor: f64,
+) {
     let size = size.max(2);
-    let stroke = (size / 3).max(1) as u16;
+    let stroke = (size as f64 / divisor).max(1.0) as u16;
     let length = size as u16;
     fill_rounded_rect(
         canvas,
@@ -954,32 +1018,6 @@ fn draw_plus(canvas: &mut Raster, centre_x: i32, centre_y: i32, size: i32, colou
         length,
         f32::from(stroke) / 2.0,
         colour,
-    );
-}
-
-fn fill_squircle(canvas: &mut Raster, x: i32, y: i32, width: u16, height: u16, colour: Rgba) {
-    if width == 0 || height == 0 {
-        return;
-    }
-    let Some(path) =
-        crate::theme::squircle_rect(x as f32, y as f32, f32::from(width), f32::from(height))
-    else {
-        return;
-    };
-    let Some(mut pixmap) = canvas.pixmap() else {
-        return;
-    };
-    let mut paint = tiny_skia::Paint::default();
-    paint.set_color(tiny_skia::Color::from_rgba8(
-        colour.r, colour.g, colour.b, colour.a,
-    ));
-    paint.anti_alias = true;
-    pixmap.fill_path(
-        &path,
-        &paint,
-        tiny_skia::FillRule::Winding,
-        tiny_skia::Transform::identity(),
-        None,
     );
 }
 
@@ -1016,65 +1054,6 @@ fn fill_rounded_rect(
         &path,
         &paint,
         tiny_skia::FillRule::Winding,
-        tiny_skia::Transform::identity(),
-        None,
-    );
-}
-
-fn draw_click_flash(
-    canvas: &mut Raster,
-    point: (i32, i32),
-    scale: f64,
-    progress: f32,
-    accent: crate::theme::Rgba,
-) {
-    let progress = progress.clamp(0.0, 1.0);
-    let fade = (1.0 - progress).powf(1.4);
-    let alpha = (150.0 * fade) as u8;
-    let radius = ((4.0 + 21.0 * progress) * scale as f32).max(1.0);
-    let Some(mut pixmap) = canvas.pixmap() else {
-        return;
-    };
-    let Some(path) = tiny_skia::PathBuilder::from_circle(point.0 as f32, point.1 as f32, radius)
-    else {
-        return;
-    };
-
-    let mut paint = tiny_skia::Paint::default();
-    paint.set_color(tiny_skia::Color::from_rgba8(
-        accent.r, accent.g, accent.b, alpha,
-    ));
-    paint.anti_alias = true;
-    pixmap.fill_path(
-        &path,
-        &paint,
-        tiny_skia::FillRule::Winding,
-        tiny_skia::Transform::identity(),
-        None,
-    );
-
-    let Some(ring) = tiny_skia::PathBuilder::from_circle(
-        point.0 as f32,
-        point.1 as f32,
-        (radius * 0.72).max(1.0),
-    ) else {
-        return;
-    };
-    let mut stroke = tiny_skia::Paint::default();
-    stroke.set_color(tiny_skia::Color::from_rgba8(
-        accent.r,
-        accent.g,
-        accent.b,
-        (220.0 * fade) as u8,
-    ));
-    stroke.anti_alias = true;
-    pixmap.stroke_path(
-        &ring,
-        &stroke,
-        &tiny_skia::Stroke {
-            width: (2.0 * scale as f32).max(1.0),
-            ..Default::default()
-        },
         tiny_skia::Transform::identity(),
         None,
     );
@@ -1191,11 +1170,11 @@ mod tests {
 
     #[test]
     fn three_windows_keep_three_squircles_and_four_plus_use_two_and_a_plus() {
-        assert_eq!(indicator_layout(1), (1, false));
-        assert_eq!(indicator_layout(2), (2, false));
-        assert_eq!(indicator_layout(3), (3, false));
-        assert_eq!(indicator_layout(4), (2, true));
-        assert_eq!(indicator_layout(12), (2, true));
+        assert_eq!(indicator_layout(1, 4), (1, false));
+        assert_eq!(indicator_layout(2, 4), (2, false));
+        assert_eq!(indicator_layout(3, 4), (3, false));
+        assert_eq!(indicator_layout(4, 4), (2, true));
+        assert_eq!(indicator_layout(12, 4), (2, true));
     }
 
     #[test]

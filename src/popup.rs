@@ -21,19 +21,6 @@ use crate::theme::{Raster, Theme};
 use crate::x11::X11;
 use maverick_ui::shape::{Corners, squircle_window};
 
-/// Row height, in logical pixels.
-const ROW: f64 = 27.0;
-/// A group break is a gap, not a full row.
-const BREAK: f64 = 8.0;
-/// Horizontal padding inside a level.
-const PADDING: f64 = 14.0;
-/// Text size, in logical pixels.
-const FONT: f64 = 12.0;
-/// Space reserved on the right of a row that opens a submenu.
-const ARROW: f64 = 16.0;
-/// A level is never narrower than this, in logical pixels.
-const MIN_WIDTH: f64 = 130.0;
-
 /// A navigation key for an open cascade.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopupKey {
@@ -82,6 +69,9 @@ struct Level {
 /// An open cascade. Empty means closed.
 pub struct Popup {
     levels: Vec<Level>,
+    /// Sizes and timings copied from the theme.
+    metrics: crate::theme::Metrics,
+    animations: crate::theme::Animations,
     scale: f64,
     radius: u16,
     flash: Option<(Window, (i32, i32), std::time::Instant)>,
@@ -112,7 +102,7 @@ impl Popup {
         // A context menu can be anchored anywhere, including the bottom of the
         // screen. Keep its first level inside the output instead of running off
         // it, exactly as a submenu would be flipped.
-        let (width, height) = measure(&entries, scale, text);
+        let (width, height) = measure(&entries, scale, text, theme.metrics.popup);
         let anchor_x = if centered {
             i32::from(anchor.0) - i32::from(width) / 2
         } else {
@@ -134,6 +124,8 @@ impl Popup {
 
         Ok(Self {
             levels: vec![level],
+            metrics: theme.metrics,
+            animations: theme.animations,
             scale,
             radius,
             flash: None,
@@ -240,7 +232,7 @@ impl Popup {
             // The cascade is a single path: anything to the right is replaced.
             self.truncate(x11, level_index);
 
-            let (width, height) = measure(&submenu, self.scale, text);
+            let (width, height) = measure(&submenu, self.scale, text, self.metrics.popup);
             let anchor = self.anchor_for(level_index, row_y, width, height, x11);
             let corners = submenu_corners(
                 self.levels[level_index].geometry,
@@ -344,7 +336,7 @@ impl Popup {
         if entry.is_folder() {
             let submenu = entry.submenu().to_vec();
             self.truncate(x11, level_index);
-            let (width, height) = measure(&submenu, self.scale, text);
+            let (width, height) = measure(&submenu, self.scale, text, self.metrics.popup);
             let row_y = self.row_top(level_index, row);
             let anchor = self.anchor_for(level_index, row_y, width, height, x11);
             let corners = submenu_corners(
@@ -404,7 +396,7 @@ impl Popup {
             .entries
             .iter()
             .take(row)
-            .map(|entry| row_height(entry, self.scale))
+            .map(|entry| row_height(entry, self.scale, self.metrics.popup))
             .sum()
     }
 
@@ -423,14 +415,16 @@ impl Popup {
                 if let Some((flash_window, (x, y), started)) = self.flash
                     && flash_window == window
                 {
-                    let progress = started.elapsed().as_secs_f32() / 0.360;
+                    let progress = started.elapsed().as_secs_f32()
+                        / self.animations.flash_duration().as_secs_f32();
                     if progress < 1.0 {
-                        crate::bar::draw_click_flash(
+                        crate::theme::draw_click_flash(
                             &mut canvas,
                             (x, y),
                             self.scale,
                             progress,
                             theme.accent,
+                            &self.animations.flash,
                         );
                     }
                 }
@@ -460,7 +454,7 @@ impl Popup {
         let mut top = 0i32;
 
         for (index, entry) in entries.iter().enumerate() {
-            let height = row_height(entry, self.scale);
+            let height = row_height(entry, self.scale, self.metrics.popup);
             if y >= top && y < top + height {
                 // A break is not a row: a click on it does nothing.
                 return matches!(entry, MenuEntry::Item { .. }).then_some(Row { index, y: top });
@@ -516,6 +510,7 @@ pub(crate) fn draw_mnemonic_underline(
     font: f32,
     colour: crate::theme::Rgba,
     scale: f64,
+    metrics: crate::theme::Popup,
 ) {
     let Some(mnemonic) = mnemonic else {
         return;
@@ -533,8 +528,8 @@ pub(crate) fn draw_mnemonic_underline(
         .map(|ch| text.measure(&ch.to_string(), font).0)
         .unwrap_or(0.0);
     let start = x + text.measure(prefix, font).0;
-    let y = baseline + (2.0 * scale as f32).max(1.0);
-    let height = (1.0 * scale as f32).max(1.0);
+    let y = baseline + (metrics.mnemonic_gap * scale).max(1.0) as f32;
+    let height = (metrics.mnemonic_width * scale).max(1.0) as f32;
     let Some(mut pixmap) = canvas.pixmap() else {
         return;
     };
@@ -555,62 +550,48 @@ fn first_selectable(entries: &[MenuEntry]) -> Option<usize> {
 }
 
 fn draw_selection(theme: &mut Theme, canvas: &mut Raster, x: f32, y: f32, width: f32, height: f32) {
-    let x_px = x.round() as i32;
-    let y_px = y.round() as i32;
-    let width_px = width.round().max(1.0) as u16;
-    let height_px = height.round().max(1.0) as u16;
-
-    if theme.has_asset("hover")
-        && let Some(image) = theme.image("hover", width_px, height_px)
-    {
-        crate::decor::blit(canvas, &image, x_px, y_px, 1.0);
-        return;
-    }
-
-    let radius = (height.min(width) * 0.30).max(1.0);
-    let Some(path) = crate::theme::squircle_surface(x, y, width, height, radius) else {
+    let selection = theme.paints.selection.clone();
+    let fallback = theme.selection;
+    let radius = (height.min(width) * theme.radius_selection()).max(1.0);
+    let Some(path) = crate::theme::squircle_surface(x, y, width, height, radius, theme.roundness())
+    else {
         return;
     };
-    let Some(mut pixmap) = canvas.pixmap() else {
-        return;
-    };
-    let mut paint = resvg::tiny_skia::Paint::default();
-    paint.set_color(resvg::tiny_skia::Color::from_rgba8(
-        theme.hover_background.r,
-        theme.hover_background.g,
-        theme.hover_background.b,
-        theme.hover_background.a,
-    ));
-    paint.anti_alias = true;
-    pixmap.fill_path(
+    theme.paint_path(
+        canvas,
+        (x, y, width, height),
         &path,
-        &paint,
-        resvg::tiny_skia::FillRule::Winding,
-        resvg::tiny_skia::Transform::identity(),
-        None,
+        &selection,
+        fallback,
+        1.0,
     );
 }
 
 /// Height one entry occupies, in device pixels.
-fn row_height(entry: &MenuEntry, scale: f64) -> i32 {
+fn row_height(entry: &MenuEntry, scale: f64, m: crate::theme::Popup) -> i32 {
     let logical = match entry {
-        MenuEntry::Separator => BREAK,
-        MenuEntry::Item { .. } => ROW,
+        MenuEntry::Separator => m.separator_height,
+        MenuEntry::Item { .. } => m.row_height,
     };
     (logical * scale).round().max(1.0) as i32
 }
 
 /// The size a level needs, in device pixels.
-fn measure(entries: &[MenuEntry], scale: f64, text: &TextEngine) -> (u16, u16) {
-    let padding = (PADDING * scale).round() as i32;
-    let arrow = (ARROW * scale).round() as i32;
-    let font = (FONT * scale) as f32;
+fn measure(
+    entries: &[MenuEntry],
+    scale: f64,
+    text: &TextEngine,
+    m: crate::theme::Popup,
+) -> (u16, u16) {
+    let padding = (m.padding * scale).round() as i32;
+    let arrow = (m.arrow_width * scale).round() as i32;
+    let font = (m.font_size * scale) as f32;
 
-    let mut width = (MIN_WIDTH * scale).round() as i32;
+    let mut width = (m.min_width * scale).round() as i32;
     let mut height = 0i32;
 
     for entry in entries {
-        height += row_height(entry, scale);
+        height += row_height(entry, scale, m);
 
         if let MenuEntry::Item { label, submenu, .. } = entry {
             let text_width = text.measure(label, font).0.round() as i32;
@@ -650,7 +631,7 @@ fn level_at(
     scale: f64,
     corners: Corners,
 ) -> Result<Level> {
-    let (width, height) = measure(&entries, scale, text);
+    let (width, height) = measure(&entries, scale, text, theme.metrics.popup);
 
     let window = x11.create_window(
         x11.root,
@@ -668,7 +649,8 @@ fn level_at(
     )?;
 
     x11.set_cardinals(window, x11.atoms.maverick_appmenu, &[1])?;
-    if let Err(err) = squircle_window(&x11.conn, window, width, height, corners) {
+    if let Err(err) = squircle_window(&x11.conn, window, width, height, corners, theme.roundness())
+    {
         tracing::warn!(%err, "cannot shape the submenu");
     }
 
@@ -724,20 +706,20 @@ fn paint(
 ) -> (Window, u16, u16, Raster) {
     let (_, _, width, height) = level.geometry;
 
-    let mut canvas = match theme.image("menu", width, height) {
-        Some(background) => background,
-        None => Raster::new(width, height),
-    };
+    let menu_paint = theme.paints.menu.clone();
+    let menu_fallback = theme.menu_background;
+    let mut canvas = theme.surface(&menu_paint, width, height, menu_fallback);
 
-    let padding = (PADDING * scale) as f32;
-    let font = (FONT * scale) as f32;
-    let row = (ROW * scale) as f32;
-    let arrow = (ARROW * scale) as f32;
+    let m = theme.metrics.popup;
+    let padding = (m.padding * scale) as f32;
+    let font = (m.font_size * scale) as f32;
+    let row = (m.row_height * scale) as f32;
+    let arrow = (m.arrow_width * scale) as f32;
 
     let mut top = 0i32;
 
     for (index, entry) in level.entries.iter().enumerate() {
-        let entry_height = row_height(entry, scale);
+        let entry_height = row_height(entry, scale, m);
 
         let MenuEntry::Item { label, submenu, .. } = entry else {
             // A break is drawn as a gap: it reads the same and needs no colour
@@ -776,6 +758,7 @@ fn paint(
             font,
             theme.menu_foreground,
             scale,
+            m,
         );
 
         if !submenu.is_empty() {
@@ -789,7 +772,7 @@ fn paint(
                 x,
                 baseline,
                 font,
-                theme.menu_foreground.with_alpha(0x90),
+                theme.menu_foreground_muted,
             );
         }
 
@@ -805,9 +788,10 @@ fn paint(
         f32::from(height),
         level.corners.radii(),
         scale as f32,
-        theme.outline_top(),
-        theme.outline_bottom(),
+        theme.outline_top,
+        theme.outline_bottom,
         omit,
+        theme.roundness(),
     );
 
     (level.window, width, height, canvas)

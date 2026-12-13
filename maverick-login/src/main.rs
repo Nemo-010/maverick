@@ -695,7 +695,7 @@ impl App {
         } else {
             self.theme.hover_background.with_alpha(0x28)
         };
-        fill_squircle(canvas, x, y, width, height, fill);
+        fill_squircle(canvas, &self.theme, x, y, width, height, fill);
 
         let colour = if self.hover_button {
             self.theme.bar_foreground
@@ -724,7 +724,7 @@ impl App {
         } else {
             self.theme.hover_background.with_alpha(0x18)
         };
-        fill_squircle(canvas, x, y, width, height, colour);
+        fill_squircle(canvas, &self.theme, x, y, width, height, colour);
 
         let scale = self.scale as f32;
         let label_colour = self.theme.menu_foreground.with_alpha(0x90);
@@ -764,7 +764,7 @@ impl App {
         } else {
             self.theme.hover_background.with_alpha(0x18)
         };
-        fill_squircle(canvas, x, y, width, height, colour);
+        fill_squircle(canvas, &self.theme, x, y, width, height, colour);
         let scale = self.scale as f32;
         let text_colour = if selected {
             self.theme.bar_foreground
@@ -831,8 +831,17 @@ fn draw_arrow(
     );
 }
 
-fn fill_squircle(canvas: &mut Raster, x: f32, y: f32, width: f32, height: f32, colour: Rgba) {
-    let Some(path) = maverick_ui::theme::squircle_rect(x, y, width, height) else {
+fn fill_squircle(
+    canvas: &mut Raster,
+    theme: &maverick_ui::theme::Theme,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    colour: Rgba,
+) {
+    let Some(path) = maverick_ui::theme::squircle_rect(x, y, width, height, theme.roundness())
+    else {
         return;
     };
     let Some(mut pixmap) = canvas.pixmap() else {

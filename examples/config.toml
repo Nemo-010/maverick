@@ -73,14 +73,61 @@ buttons = ["minimize", "maximize", "close", "pin"]
 [theme]
 # A directory name under the XDG/system theme directories, or an explicit path.
 name = "maverick"
-# Optional color overrides; omitted values come from themes/maverick/theme.toml.
+# Optional palette overrides; omitted values come from the theme's theme.toml
+# and then the built-in palette. Every colour the WM draws derives from these,
+# so a theme is mostly this block.
 # accent = "#4c9aff"
 # border = "#0a0d10"
 # hover_background = "#d8dee928"
+# bar_foreground_dim = "#d8dee9b0"
+# menu_foreground_faint = "#d8dee980"
+# outline_top = "#d8dee948"
+# panel_background = "#101418f0"
+# placeholder_background = "#4c9affc0"
+# ring = "#4c9affdc"
+# calendar_today = "#4c9aff60"
 # indicator = "#4c9aff"
 # indicator_inactive = "#4c9affb0"
 # selection = "#4c9aff"
 # background_opacity = 0.9
+
+# A surface can also be painted with a gradient or with an SVG from the theme
+# directory instead of a flat colour. An asset is rasterised to the element's
+# own box, so one SVG works at any size.
+# [theme.paint]
+# hover = { from = "#4c9aff", to = "#2a6fd0", angle = 90.0 }
+# placeholder = { asset = "placeholder" }
+# `fit` keeps a square asset square inside a wide box: "stretch" (the default)
+# scales each axis independently, "contain" scales uniformly and centres.
+# start = { asset = "start", fit = "contain" }
+
+# Corner shape: one curve for the whole desktop, plus a radius per surface.
+# `roundness` is the superellipse exponent: 2.0 is an ellipse, 2.65 the Meego
+# squircle, higher values squarer shoulders. The radii are logical pixels, and
+# an absent one follows [decorations] corner_radius.
+# [theme.metrics]
+# roundness = 2.65
+# icon_radius = 0.35   # corner cut into app icons, as a fraction of their side
+# [theme.metrics.radii]
+# bar = 0.0          # the bar itself; 0 is flush with its edge
+# launcher = 12.0
+# calendar = 12.0
+# popup = 12.0
+# thumbnail = 12.0
+# frame = 12.0       # overrides [decorations] corner_radius for frames
+
+# Sizes and timings layer the same way: the built-in values, then the theme's
+# `theme.toml`, then these. See docs/THEME.md for every key.
+# [theme.metrics.launcher]
+# row_height = 25.0
+# rows = 10
+# [theme.metrics.bar]
+# padding = 9.0
+# glyph = 18.0
+# [theme.animation]
+# open = { duration = 180 }
+# close = { duration = 190, inset = 6.0 }
+# flash = { duration = 360 }
 
 # Root background. Disabled by default so the WM does not fight a desktop shell
 # that already sets one.
