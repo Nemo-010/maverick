@@ -12,9 +12,7 @@
 
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::path::Path;
-use std::process::Command;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use image::imageops;
@@ -90,6 +88,9 @@ pub enum ClickAction {
     ToggleCaffeine,
     /// Focus (or minimize) a running dock window from the integrated dock.
     DockWindow(Window),
+    /// Open (or close) a control panel that hangs under the module, identified
+    /// by its kind so the same panel can be found again.
+    TogglePanel(&'static str),
 }
 
 pub struct ModuleCtx<'a> {
@@ -164,6 +165,21 @@ pub struct Bar {
     popup: Option<crate::popup::Popup>,
     /// The month view opened from the clock.
     calendar: Option<Calendar>,
+    /// A control panel hanging under a module: volume, network.
+    panel: Option<crate::panel::Panel>,
+
+    /// The generations the open panel was built from, so `tick` knows when to
+    /// rebuild it without comparing every row.
+    panel_sound_generation: u64,
+    panel_network_generation: u64,
+    /// The module the pointer is over when a wheel event arrives, so a wheel
+    /// over the volume indicator steps it.
+    scroll_target: Option<(usize, i32, u16)>,
+    /// Generations of the background monitors this bar has drawn, and whether
+    /// one of them moved since the last paint.
+    monitor_network_generation: u64,
+    monitor_sound_generation: u64,
+    dirty_monitors: bool,
     /// The explicitly requested close-window picker.
     thumbnails: Option<ThumbPopup>,
     /// True when the thumbnail picker is being used to close a window.
@@ -322,6 +338,13 @@ impl Bar {
             appmenu: AppMenuState::new(),
             popup: None,
             calendar: None,
+            panel: None,
+            panel_sound_generation: 0,
+            panel_network_generation: 0,
+            scroll_target: None,
+            monitor_network_generation: 0,
+            monitor_sound_generation: 0,
+            dirty_monitors: false,
             thumbnails: None,
             thumb_close: false,
             pending_tray_menu: None,
@@ -550,6 +573,21 @@ impl Bar {
 
     /// Scroll the launcher result list by wheel clicks.
     pub fn scroll(&mut self, wm: &mut Wm, delta: isize) -> Result<bool> {
+        // Wheel over a module that has a volume steps it; that is what a
+        // scroll wheel over a volume indicator is for.
+        if let Some((index, _, _)) = self.scroll_target {
+            if self
+                .modules
+                .get(index)
+                .is_some_and(|module| module.name() == "sound")
+                && let Some(host) = wm.sound.as_ref()
+            {
+                let step = if delta < 0 { 5 } else { -5 };
+                host.send(crate::sound::Command::Step(step));
+                return Ok(true);
+            }
+        }
+
         let Some(menu) = self.menu.as_mut() else {
             return Ok(false);
         };
@@ -675,6 +713,10 @@ impl Bar {
     pub fn handles_pointer(&self, window: Window) -> bool {
         window == self.window
             || self
+                .panel
+                .as_ref()
+                .is_some_and(|panel| panel.contains(window))
+            || self
                 .calendar
                 .as_ref()
                 .is_some_and(|calendar| calendar.contains(window))
@@ -686,6 +728,29 @@ impl Bar {
 
     /// Update the bar's hover pill and application-menu cascade.
     pub fn pointer_motion(&mut self, wm: &mut Wm, window: Window, x: i32, y: i32) -> Result<bool> {
+        // A slider drag follows the pointer even when it leaves the row, so the
+        // panel sees motion before anything else.
+        if let Some(action) = self.panel.as_mut().and_then(|panel| panel.drag_to(x)) {
+            self.apply_panel_action(wm, action);
+            self.refresh_panel(wm);
+            return Ok(true);
+        }
+        if self
+            .panel
+            .as_mut()
+            .is_some_and(|panel| panel.contains(window) && panel.pointer_motion(x, y))
+        {
+            self.paint_panel(wm)?;
+            wm.x11.flush();
+            return Ok(true);
+        }
+        if self
+            .panel
+            .as_ref()
+            .is_some_and(|panel| panel.contains(window))
+        {
+            return Ok(true);
+        }
         if self
             .calendar
             .as_mut()
@@ -719,6 +784,7 @@ impl Bar {
         }
 
         let target = self.hit_test(x, y);
+        self.scroll_target = target;
         let hover = target.and_then(|(index, offset, width)| self.hover_rect(index, offset, width));
         let hover_changed = hover != self.hover;
         if hover_changed {
@@ -764,6 +830,15 @@ impl Bar {
     }
 
     pub fn pointer_leave(&mut self, wm: &mut Wm, window: Window, root_x: i16, root_y: i16) {
+        if self
+            .panel
+            .as_mut()
+            .is_some_and(|panel| panel.contains(window) && panel.pointer_leave())
+        {
+            let _ = self.paint_panel(wm);
+            wm.x11.flush();
+            return;
+        }
         let point = (i32::from(root_x), i32::from(root_y));
         let inside = |geometry: (i16, i16, u16, u16)| {
             let (x, y, width, height) = geometry;
@@ -820,6 +895,288 @@ impl Bar {
         if let Some(mut popup) = self.popup.take() {
             popup.close(x11);
         }
+    }
+
+    /// Open or close a control panel. Only one panel, and only one popup of any
+    /// kind, is open at a time.
+    fn toggle_panel(&mut self, wm: &mut Wm, kind: &'static str, anchor: (i16, i16)) -> Result<()> {
+        let already = self.panel.as_ref().is_some_and(|panel| panel.kind == kind);
+        self.close_panel(&wm.x11);
+        if already {
+            return Ok(());
+        }
+        self.close_appmenu(&wm.x11);
+        self.close_calendar(&wm.x11);
+        self.close_launcher(&wm.x11);
+        self.close_thumbnails(&wm.x11);
+
+        let (title, rows) = match kind {
+            "sound" => self.sound_panel_rows(wm),
+            "network" => self.network_panel_rows(wm),
+            _ => return Ok(()),
+        };
+        let radius = self.radius_popup;
+        match crate::panel::Panel::open(
+            &wm.x11, &wm.theme, &wm.text, kind, title, rows, anchor, self.scale, radius,
+        ) {
+            Ok(panel) => {
+                self.panel = Some(panel);
+                self.panel_sound_generation =
+                    wm.sound.as_ref().map(|host| host.generation()).unwrap_or(0);
+                self.panel_network_generation = wm
+                    .network
+                    .as_ref()
+                    .map(|host| host.generation())
+                    .unwrap_or(0);
+                self.paint_panel(wm)?;
+                wm.x11.flush();
+            }
+            Err(err) => tracing::warn!(%err, kind, "cannot open the panel"),
+        }
+        Ok(())
+    }
+
+    /// Carry out a click on a panel row.
+    fn apply_panel_action(&mut self, wm: &mut Wm, action: crate::panel::PanelAction) {
+        use crate::panel::{PanelAction, PanelTarget};
+
+        match action {
+            PanelAction::SetVolume { target, volume } => {
+                let command = match target {
+                    PanelTarget::Sink(sink) => {
+                        crate::sound::Command::SetSinkVolume { sink, volume }
+                    }
+                    PanelTarget::Stream(stream) => {
+                        crate::sound::Command::SetStreamVolume { stream, volume }
+                    }
+                    PanelTarget::Default => crate::sound::Command::SetVolume(volume),
+                };
+                if let Some(host) = wm.sound.as_ref() {
+                    host.send(command);
+                }
+            }
+            PanelAction::ToggleMute { target } => {
+                let command = match target {
+                    PanelTarget::Sink(sink) => crate::sound::Command::ToggleSinkMute { sink },
+                    PanelTarget::Stream(stream) => {
+                        crate::sound::Command::ToggleStreamMute { stream }
+                    }
+                    PanelTarget::Default => crate::sound::Command::ToggleMute,
+                };
+                if let Some(host) = wm.sound.as_ref() {
+                    host.send(command);
+                }
+            }
+            PanelAction::SetDefault { name } => {
+                if let Some(host) = wm.sound.as_ref() {
+                    host.send(crate::sound::Command::SetDefaultSink { name });
+                }
+            }
+            PanelAction::Command(command) => match command.as_str() {
+                // Bluetooth and Wi-Fi switching is a hardware toggle; the panel
+                // asks the same tool the module's click does.
+                "bluetooth-toggle" => {
+                    crate::spawn::command("rfkill toggle bluetooth");
+                    if let Some(host) = wm.network.as_ref() {
+                        host.refresh();
+                    }
+                }
+                other => tracing::debug!(command = other, "panel command"),
+            },
+            PanelAction::ToggleDevice { address } => {
+                tracing::debug!(address = %address, "bluetooth device toggle requested");
+            }
+        }
+        let _ = wm;
+    }
+
+    /// Rebuild a panel's rows from the current state and repaint it.
+    fn refresh_panel(&mut self, wm: &mut Wm) {
+        let Some(kind) = self.panel.as_ref().map(|panel| panel.kind) else {
+            return;
+        };
+        let (title, rows) = match kind {
+            "sound" => self.sound_panel_rows(wm),
+            "network" => self.network_panel_rows(wm),
+            _ => return,
+        };
+        self.panel_sound_generation = wm.sound.as_ref().map(|host| host.generation()).unwrap_or(0);
+        self.panel_network_generation = wm
+            .network
+            .as_ref()
+            .map(|host| host.generation())
+            .unwrap_or(0);
+        if let Some(panel) = self.panel.as_mut() {
+            panel.title = title;
+            panel.set_rows(rows);
+        }
+        if let Err(err) = self.paint_panel(wm) {
+            tracing::warn!(%err, "cannot repaint the panel");
+        }
+        wm.x11.flush();
+    }
+
+    /// The panel's window, for routing a release back to it.
+    pub fn panel_window(&self) -> Option<Window> {
+        self.panel.as_ref().map(|panel| panel.window())
+    }
+
+    /// End a slider drag.
+    pub fn panel_release(&mut self) {
+        if let Some(panel) = self.panel.as_mut() {
+            panel.release();
+        }
+    }
+
+    fn close_panel(&mut self, x11: &X11) -> bool {
+        let Some(mut panel) = self.panel.take() else {
+            return false;
+        };
+        panel.close(x11);
+        true
+    }
+
+    fn paint_panel(&mut self, wm: &mut Wm) -> Result<()> {
+        let Some(panel) = self.panel.as_mut() else {
+            return Ok(());
+        };
+        panel.paint(&wm.x11, &mut wm.theme, &wm.text)
+    }
+
+    /// The rows the sound panel shows: one slider per output, one per
+    /// application that is playing, and the mute switches.
+    fn sound_panel_rows(&self, wm: &Wm) -> (String, Vec<crate::panel::PanelRow>) {
+        use crate::panel::{PanelAction, PanelRow, PanelTarget};
+
+        let Some(host) = wm.sound.as_ref() else {
+            return ("Sound".into(), vec![PanelRow::row("No audio", "")]);
+        };
+        let state = host.state();
+        if !state.available {
+            return (
+                "Sound".into(),
+                vec![PanelRow::row(
+                    format!("No audio backend ({})", state.backend.program()),
+                    "",
+                )],
+            );
+        }
+
+        let mut rows = Vec::new();
+        for sink in &state.sinks {
+            let label = if sink.default {
+                format!("{} (default)", sink.description)
+            } else {
+                sink.description.clone()
+            };
+            let mut row = PanelRow::slider(
+                label,
+                sink.volume,
+                PanelAction::SetVolume {
+                    target: PanelTarget::Sink(sink.index),
+                    volume: sink.volume,
+                },
+            );
+            row.value = if sink.muted {
+                "muted".into()
+            } else {
+                format!("{}%", sink.volume)
+            };
+            row = row.with_off(sink.muted).with_selected(sink.default);
+            rows.push(row);
+        }
+
+        if !state.streams.is_empty() {
+            rows.push(PanelRow::separator());
+            for stream in &state.streams {
+                let mut row = PanelRow::slider(
+                    stream.app.clone(),
+                    stream.volume,
+                    PanelAction::SetVolume {
+                        target: PanelTarget::Stream(stream.index),
+                        volume: stream.volume,
+                    },
+                );
+                row.value = if stream.muted {
+                    "muted".into()
+                } else {
+                    format!("{}%", stream.volume)
+                };
+                rows.push(row.with_off(stream.muted));
+            }
+        }
+
+        let _ = wm;
+        (format!("Sound ({})", state.backend.program()), rows)
+    }
+
+    /// The rows the network panel shows: every interface with its state, and a
+    /// Bluetooth switch when there is an adapter.
+    fn network_panel_rows(&self, wm: &Wm) -> (String, Vec<crate::panel::PanelRow>) {
+        use crate::panel::{PanelAction, PanelRow};
+
+        let Some(host) = wm.network.as_ref() else {
+            return ("Network".into(), vec![PanelRow::row("No network", "")]);
+        };
+        let state = host.state();
+
+        let mut rows = Vec::new();
+        if state.wifi {
+            let ssid = state.ssid.clone().unwrap_or_else(|| {
+                if state.wifi_connected {
+                    "connected".into()
+                } else {
+                    "not connected".into()
+                }
+            });
+            let value = match state.signal {
+                Some(signal) if state.wifi_connected => format!("{signal}%"),
+                _ => String::new(),
+            };
+            rows.push(
+                PanelRow::row("Wi-Fi", ssid)
+                    .with_action(PanelAction::Command("wifi".into()))
+                    .with_off(!state.wifi_connected)
+                    .with_selected(state.wifi_connected),
+            );
+            if let Some(interface) = state.wireless() {
+                let _ = interface;
+                if let Some(row) = rows.last_mut() {
+                    row.value = value;
+                }
+            }
+        }
+
+        for interface in state.wired() {
+            let value = if interface.up && interface.carrier {
+                "connected".to_string()
+            } else if interface.carrier {
+                "no address".to_string()
+            } else {
+                "unplugged".to_string()
+            };
+            rows.push(
+                PanelRow::row(interface.name.clone(), value)
+                    .with_off(!(interface.up && interface.carrier))
+                    .with_selected(interface.up && interface.carrier),
+            );
+        }
+
+        if state.bluetooth {
+            rows.push(PanelRow::separator());
+            rows.push(
+                PanelRow::row("Bluetooth", if state.bluetooth_on { "on" } else { "off" })
+                    .with_action(PanelAction::Command("bluetooth-toggle".into()))
+                    .with_off(!state.bluetooth_on),
+            );
+        }
+
+        if rows.is_empty() {
+            rows.push(PanelRow::row("No interfaces", ""));
+        }
+
+        let _ = wm;
+        ("Network".into(), rows)
     }
 
     fn close_calendar(&mut self, x11: &X11) -> bool {
@@ -1436,6 +1793,23 @@ impl Bar {
     pub fn tick(&mut self, wm: &mut Wm, frame_due: bool) -> Result<()> {
         let a = self.animations;
 
+        // The network and audio monitors publish on their own threads; a new
+        // generation is the only signal this bar needs to redraw.
+        let network = wm
+            .network
+            .as_ref()
+            .map(|host| host.generation())
+            .unwrap_or(0);
+        if network != self.monitor_network_generation {
+            self.monitor_network_generation = network;
+            self.dirty_monitors = true;
+        }
+        let sound = wm.sound.as_ref().map(|host| host.generation()).unwrap_or(0);
+        if sound != self.monitor_sound_generation {
+            self.monitor_sound_generation = sound;
+            self.dirty_monitors = true;
+        }
+
         self.metrics = wm.theme.metrics;
         self.animations = wm.theme.animations;
         self.radius_launcher = wm.theme.radius_launcher(self.scale);
@@ -1489,6 +1863,33 @@ impl Bar {
         // showing a tree that no longer exists.
         if self.refresh_appmenu(wm) {
             self.close_appmenu(&wm.x11);
+            dirty = true;
+        }
+
+        // An open panel follows its own module's state, so a volume changed
+        // elsewhere (a media key, another applet) shows up without a click.
+        if let Some(kind) = self.panel.as_ref().map(|panel| panel.kind) {
+            let changed = match kind {
+                "sound" => wm
+                    .sound
+                    .as_ref()
+                    .is_some_and(|host| host.generation() != self.panel_sound_generation),
+                "network" => wm
+                    .network
+                    .as_ref()
+                    .is_some_and(|host| host.generation() != self.panel_network_generation),
+                _ => false,
+            };
+            if changed {
+                self.refresh_panel(wm);
+            }
+        }
+
+        if std::mem::take(&mut self.dirty_monitors) {
+            dirty = true;
+        }
+
+        if std::mem::take(&mut self.dirty_monitors) {
             dirty = true;
         }
 
@@ -1616,6 +2017,25 @@ impl Bar {
             return Ok(());
         }
 
+        if self
+            .panel
+            .as_ref()
+            .is_some_and(|panel| panel.contains(window))
+        {
+            let action = self.panel.as_mut().and_then(|panel| panel.press(x, y));
+            match action {
+                Some(action) => {
+                    self.apply_panel_action(wm, action);
+                    self.refresh_panel(wm);
+                }
+                // A click on the panel's own background closes it, which is what
+                // a popup that has no title bar should do.
+                None => {
+                    self.close_panel(&wm.x11);
+                }
+            }
+            return Ok(());
+        }
         if self
             .calendar
             .as_ref()
@@ -1787,6 +2207,12 @@ impl Bar {
                 let width = self.widths.get(index).copied().unwrap_or(0);
                 let anchor = self.popup_anchor(left + i32::from(width) / 2);
                 self.toggle_calendar(wm, anchor)?;
+            }
+            Some(ClickAction::TogglePanel(kind)) => {
+                let left = self.positions.get(index).copied().unwrap_or(0);
+                let width = self.widths.get(index).copied().unwrap_or(0);
+                let anchor = self.popup_anchor(left + i32::from(width) / 2);
+                self.toggle_panel(wm, kind, anchor)?;
             }
             Some(ClickAction::ToggleCaffeine) => {
                 if let Err(err) = wm.toggle_caffeine() {
@@ -2371,6 +2797,7 @@ impl Bar {
 
     pub fn paint(&mut self, wm: &mut Wm) -> Result<()> {
         self.paint_bar(wm)?;
+        self.paint_panel(wm)?;
         self.paint_menu(wm)?;
         self.paint_popup(wm)?;
         self.paint_calendar(wm)?;
@@ -2653,9 +3080,9 @@ fn build_modules(config: &Config) -> Vec<Box<dyn Module>> {
             "launcher" => Some(Box::new(LauncherModule)),
             "workspaces" => Some(Box::new(WorkspacesModule)),
             "spacer" => Some(Box::new(SpacerModule)),
-            "status" => Some(Box::new(StatusModule::new())),
-            "ethernet" => Some(Box::new(EthernetModule::new())),
-            "sound" => Some(Box::new(SoundModule::new())),
+            "status" => Some(Box::new(StatusModule)),
+            "ethernet" => Some(Box::new(EthernetModule)),
+            "sound" => Some(Box::new(SoundModule)),
             "caffeine" => Some(Box::new(CaffeineModule)),
             "dock" => Some(Box::new(DockBarModule)),
             "tray" => Some(Box::new(TrayModule::new())),
@@ -3049,68 +3476,12 @@ impl Module for SpacerModule {
 /// Detection is a filesystem check rather than a background service: a wireless
 /// interface appears as `/sys/class/net/*/wireless`, an adapter as
 /// `/sys/class/bluetooth/hci0`.
-struct StatusModule {
-    wifi: bool,
-    bluetooth: bool,
-    bluetooth_on: bool,
-    /// Wi-Fi and Bluetooth come and go on the scale of a setting being
-    /// toggled, not a frame. Probing `/sys` on every loop iteration used to
-    /// cost more than the rest of the bar tick put together; twice a second is
-    /// still quicker than the eye can press a switch.
-    last: Instant,
-}
-
-impl StatusModule {
-    fn new() -> Self {
-        Self {
-            wifi: detect_wifi(),
-            bluetooth: detect_bluetooth(),
-            bluetooth_on: bluetooth_enabled(),
-            last: Instant::now(),
-        }
-    }
-}
-
-fn detect_wifi() -> bool {
-    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let path = entry.path();
-        path.join("wireless").exists() || path.join("phy80211").exists()
-    })
-}
-
-fn detect_bluetooth() -> bool {
-    Path::new("/sys/class/bluetooth/hci0").exists()
-}
-
-/// Whether the Bluetooth radio is unblocked, from the rfkill switches.
-fn bluetooth_enabled() -> bool {
-    let Ok(entries) = std::fs::read_dir("/sys/class/rfkill") else {
-        return true;
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let kind = std::fs::read_to_string(path.join("type")).unwrap_or_default();
-        if kind.trim() != "bluetooth" {
-            continue;
-        }
-
-        let blocked = |name: &str| {
-            std::fs::read_to_string(path.join(name))
-                .map(|value| value.trim() != "0")
-                .unwrap_or(false)
-        };
-        if blocked("soft") || blocked("hard") {
-            return false;
-        }
-    }
-
-    // No rfkill node: trust the adapter's existence.
-    true
-}
+/// Wi-Fi and Bluetooth indicators.
+///
+/// A pure view of [`crate::network`]'s state: the monitor thread does the
+/// probing, so this module has nothing of its own to keep and cannot disagree
+/// with the network panel.
+struct StatusModule;
 
 impl Module for StatusModule {
     fn name(&self) -> &'static str {
@@ -3120,7 +3491,7 @@ impl Module for StatusModule {
     fn measure(&self, ctx: &ModuleCtx<'_>) -> u16 {
         let m = ctx.theme.metrics;
 
-        let count = u16::from(self.wifi) + u16::from(self.bluetooth);
+        let count = u16::from(ctx.bar.network.wifi) + u16::from(ctx.bar.network.bluetooth);
         count.saturating_mul((m.bar.glyph * ctx.scale) as u16)
     }
 
@@ -3131,14 +3502,14 @@ impl Module for StatusModule {
         let mut cursor = x;
 
         for (present, name) in [
-            (self.wifi, "status-wifi"),
-            (self.bluetooth, "status-bluetooth"),
+            (ctx.bar.network.wifi, "status-wifi"),
+            (ctx.bar.network.bluetooth, "status-bluetooth"),
         ] {
             if !present {
                 continue;
             }
             if let Some(image) = ctx.glyphs.get(name) {
-                let opacity = if name == "status-bluetooth" && !self.bluetooth_on {
+                let opacity = if name == "status-bluetooth" && !ctx.bar.network.bluetooth_on {
                     m.bar.dim_opacity as f32
                 } else {
                     1.0
@@ -3154,21 +3525,9 @@ impl Module for StatusModule {
         }
     }
 
+    /// The network monitor owns the probing; this only mirrors what it last
+    /// published. `Bar::tick` calls `sync` with the generation it saw.
     fn update(&mut self, _now: SystemTime) -> bool {
-        if self.last.elapsed() < Duration::from_secs(2) {
-            return false;
-        }
-        self.last = Instant::now();
-        let wifi = detect_wifi();
-        let bluetooth = detect_bluetooth();
-        let bluetooth_on = bluetooth_enabled();
-
-        if wifi != self.wifi || bluetooth != self.bluetooth || bluetooth_on != self.bluetooth_on {
-            self.wifi = wifi;
-            self.bluetooth = bluetooth;
-            self.bluetooth_on = bluetooth_on;
-            return true;
-        }
         false
     }
 
@@ -3179,15 +3538,17 @@ impl Module for StatusModule {
         let index = (offset / cell).max(0) as usize;
 
         let mut present = Vec::new();
-        if self.wifi {
+        if ctx.bar.network.wifi {
             present.push("wifi");
         }
-        if self.bluetooth {
+        if ctx.bar.network.bluetooth {
             present.push("bluetooth");
         }
 
         match present.get(index) {
-            Some(&"bluetooth") => Some(ClickAction::Run("rfkill toggle bluetooth".to_string())),
+            // The panel has the switch; a click on the indicator opens it.
+            Some(&"bluetooth") => Some(ClickAction::TogglePanel("network")),
+            Some(&"wifi") => Some(ClickAction::TogglePanel("network")),
             _ => None,
         }
     }
@@ -3384,22 +3745,8 @@ impl Module for TrayModule {
     }
 }
 
-struct EthernetModule {
-    present: bool,
-    up: bool,
-    last: Instant,
-}
-
-impl EthernetModule {
-    fn new() -> Self {
-        let (present, up) = ethernet_status();
-        Self {
-            present,
-            up,
-            last: Instant::now(),
-        }
-    }
-}
+/// The wired link indicator, also a pure view of the network monitor.
+struct EthernetModule;
 
 impl Module for EthernetModule {
     fn name(&self) -> &'static str {
@@ -3409,7 +3756,7 @@ impl Module for EthernetModule {
     fn measure(&self, ctx: &ModuleCtx<'_>) -> u16 {
         let m = ctx.theme.metrics;
 
-        if !self.present {
+        if !ctx.bar.network.ethernet {
             return 0;
         }
         if ctx.glyphs.contains_key("status-ethernet") {
@@ -3423,16 +3770,24 @@ impl Module for EthernetModule {
     fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, _width: u16) {
         let m = ctx.theme.metrics;
 
-        if !self.present {
+        if !ctx.bar.network.ethernet {
             return;
         }
 
         let size = (m.bar.glyph * ctx.scale).round() as u16;
-        let opacity = if self.up { 1.0 } else { 0.4 };
+        let opacity = if ctx.bar.network.ethernet_up {
+            1.0
+        } else {
+            ctx.theme.metrics.bar.dim_opacity as f32
+        };
         let colour = ctx
             .theme
             .bar_foreground
-            .with_alpha(if self.up { 0xff } else { 0x70 });
+            .with_alpha(if ctx.bar.network.ethernet_up {
+                0xff
+            } else {
+                0x70
+            });
 
         if let Some(image) = ctx.glyphs.get("status-ethernet") {
             let (px, py) = if ctx.vertical {
@@ -3467,70 +3822,18 @@ impl Module for EthernetModule {
         }
     }
 
+    /// The network monitor owns the probing; this module only draws it.
     fn update(&mut self, _now: SystemTime) -> bool {
-        if self.last.elapsed() < Duration::from_secs(2) {
-            return false;
-        }
-        self.last = Instant::now();
-        let (present, up) = ethernet_status();
-        let changed = present != self.present || up != self.up;
-        self.present = present;
-        self.up = up;
-        changed
+        false
     }
 }
 
-fn ethernet_status() -> (bool, bool) {
-    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
-        return (false, false);
-    };
-
-    let mut present = false;
-    let mut up = false;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name == "lo" || name.starts_with("wl") {
-            continue;
-        }
-        let path = entry.path();
-        if path.join("wireless").exists() || path.join("phy80211").exists() {
-            continue;
-        }
-        if !path.join("device").exists() && !name.starts_with("en") && !name.starts_with("eth") {
-            continue;
-        }
-
-        present = true;
-        let carrier = std::fs::read_to_string(path.join("carrier"))
-            .map(|value| value.trim() == "1")
-            .unwrap_or(false);
-        let operstate = std::fs::read_to_string(path.join("operstate"))
-            .map(|value| value.trim() == "up")
-            .unwrap_or(false);
-        up |= carrier || operstate;
-    }
-
-    (present, up)
-}
-
-struct SoundModule {
-    available: bool,
-    volume: u8,
-    muted: bool,
-    last: Instant,
-}
-
-impl SoundModule {
-    fn new() -> Self {
-        let state = read_sound();
-        Self {
-            available: state.is_some(),
-            volume: state.map_or(0, |(volume, _)| volume),
-            muted: state.is_some_and(|(_, muted)| muted),
-            last: Instant::now(),
-        }
-    }
-}
+/// The default output's volume.
+///
+/// A pure view of [`crate::sound`]'s state: the monitor thread owns the process
+/// forks, and this module draws the number it last published. That is why a
+/// second output's bar shows the same volume without a second thread.
+struct SoundModule;
 
 impl Module for SoundModule {
     fn name(&self) -> &'static str {
@@ -3540,12 +3843,12 @@ impl Module for SoundModule {
     fn measure(&self, ctx: &ModuleCtx<'_>) -> u16 {
         let m = ctx.theme.metrics;
 
-        if !self.available {
+        if !ctx.bar.sound.available {
             return 0;
         }
 
         let px = m.bar.small_font_size as f32 * ctx.scale as f32;
-        let text = format!("{}%", self.volume);
+        let text = format!("{}%", ctx.bar.sound.volume);
         let text_width = ctx.text.measure(&text, px).0;
         let icon = (m.bar.glyph * ctx.scale) as u16;
         let has_icon = ctx.glyphs.contains_key("status-volume")
@@ -3566,14 +3869,14 @@ impl Module for SoundModule {
     fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, _width: u16) {
         let m = ctx.theme.metrics;
 
-        if !self.available {
+        if !ctx.bar.sound.available {
             return;
         }
 
         let px = m.bar.small_font_size as f32 * ctx.scale as f32;
-        let text = format!("{}%", self.volume);
+        let text = format!("{}%", ctx.bar.sound.volume);
         let baseline = canvas.height as f32 / 2.0 + px * m.text_baseline as f32;
-        let icon_name = if self.muted {
+        let icon_name = if ctx.bar.sound.muted {
             "status-volume-muted"
         } else {
             "status-volume"
@@ -3582,7 +3885,7 @@ impl Module for SoundModule {
             .glyphs
             .get(icon_name)
             .or_else(|| ctx.glyphs.get("status-volume"));
-        let colour = if self.muted {
+        let colour = if ctx.bar.sound.muted {
             ctx.theme.bar_foreground_disabled
         } else {
             ctx.theme.bar_foreground
@@ -3596,7 +3899,7 @@ impl Module for SoundModule {
                     icon,
                     (i32::from(canvas.width) - i32::from(size)) / 2,
                     x,
-                    if self.muted {
+                    if ctx.bar.sound.muted {
                         m.bar.muted_opacity as f32
                     } else {
                         1.0
@@ -3625,7 +3928,7 @@ impl Module for SoundModule {
                 icon,
                 x,
                 y,
-                if self.muted {
+                if ctx.bar.sound.muted {
                     m.bar.muted_opacity as f32
                 } else {
                     1.0
@@ -3639,72 +3942,18 @@ impl Module for SoundModule {
     }
 
     fn update(&mut self, _now: SystemTime) -> bool {
-        // Without a mixer to talk to, asking `pactl` twice a second forks two
-        // processes forever and learns nothing. While the module is
-        // unavailable it retries slowly instead.
-        let interval = if self.available {
-            Duration::from_secs(1)
-        } else {
-            Duration::from_secs(15)
-        };
-        if self.last.elapsed() < interval {
-            return false;
-        }
-        self.last = Instant::now();
-
-        match read_sound() {
-            Some((volume, muted)) => {
-                let changed = !self.available || volume != self.volume || muted != self.muted;
-                self.available = true;
-                self.volume = volume;
-                self.muted = muted;
-                changed
-            }
-            None => {
-                let changed = self.available;
-                self.available = false;
-                changed
-            }
-        }
+        false
     }
 
-    fn click(&mut self, _offset: i32, _width: u16, _ctx: &ModuleCtx<'_>) -> Option<ClickAction> {
-        self.available
-            .then(|| ClickAction::Run("pactl set-sink-mute @DEFAULT_SINK@ toggle".to_string()))
+    fn click(&mut self, _offset: i32, _width: u16, ctx: &ModuleCtx<'_>) -> Option<ClickAction> {
+        // Left click opens the panel, which has the slider and the per-output
+        // and per-application controls; there is nothing useful a single click
+        // could do that the panel does not do better.
+        ctx.bar
+            .sound
+            .available
+            .then_some(ClickAction::TogglePanel("sound"))
     }
-}
-
-fn read_sound() -> Option<(u8, bool)> {
-    let volume = Command::new("pactl")
-        .env("LC_ALL", "C")
-        .args(["get-sink-volume", "@DEFAULT_SINK@"])
-        .output()
-        .ok()?;
-    if !volume.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&volume.stdout);
-    let before_percent = text.split('%').next()?;
-    let digits: String = before_percent
-        .chars()
-        .rev()
-        .take_while(|ch| ch.is_ascii_digit())
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect();
-    let volume = digits.parse::<u16>().ok()?.min(150) as u8;
-
-    let mute = Command::new("pactl")
-        .env("LC_ALL", "C")
-        .args(["get-sink-mute", "@DEFAULT_SINK@"])
-        .output()
-        .ok()?;
-    let muted = String::from_utf8_lossy(&mute.stdout)
-        .to_ascii_lowercase()
-        .contains("yes");
-
-    Some((volume, muted))
 }
 
 struct CaffeineModule;

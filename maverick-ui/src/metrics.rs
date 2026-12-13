@@ -270,6 +270,50 @@ metrics_group! {
 }
 
 metrics_group! {
+    /// A control popup: the volume and network panels that hang off the bar.
+    ///
+    /// These are list-shaped rather than calendar-shaped, so they have their own
+    /// group: a header row, one row per control, and a slider whose track height
+    /// and knob size are what make it usable at 1x and at 2x.
+    Panel, PanelPatch, "Overrides for [`Panel`].", {
+        /// Width of the panel before it is grown to fit its labels.
+        width: f64 = 280.0,
+        /// Height of the title row at the top.
+        header_height: f64 = 30.0,
+        /// Height of one control row.
+        row_height: f64 = 30.0,
+        /// Height of a gap that separates groups.
+        separator_height: f64 = 8.0,
+        /// Padding on the left and right.
+        padding: f64 = 12.0,
+        /// Padding above and below the content.
+        vertical_padding: f64 = 8.0,
+        /// Font size of the title.
+        title_font_size: f64 = 11.0,
+        /// Font size of a row's label.
+        label_font_size: f64 = 10.5,
+        /// Font size of a row's value, e.g. "45%".
+        value_font_size: f64 = 10.0,
+        /// Width of the value column on the right.
+        value_width: f64 = 42.0,
+        /// Height of a slider track.
+        slider_height: f64 = 4.0,
+        /// Radius of the slider knob.
+        knob_radius: f64 = 6.0,
+        /// Gap between a row's label and its slider.
+        label_gap: f64 = 8.0,
+        /// Inset of a row's highlight pill from the panel edge.
+        row_inset: f64 = 2.0,
+        /// Opacity of a slider's filled portion.
+        fill_opacity: f64 = 0.9,
+        /// Opacity of a slider's empty portion.
+        track_opacity: f64 = 0.25,
+        /// The panel is never narrower than this.
+        min_width: f64 = 200.0,
+    }
+}
+
+metrics_group! {
     /// The window picker the dock opens.
     Thumbnail, ThumbnailPatch, "Overrides for [`Thumbnail`].", {
         /// Preview size for one window.
@@ -424,6 +468,7 @@ pub struct Metrics {
     pub frame: Frame,
     pub placeholder: Placeholder,
     pub thumbnail: Thumbnail,
+    pub panel: Panel,
 }
 
 impl Default for Metrics {
@@ -441,6 +486,7 @@ impl Default for Metrics {
             frame: Frame::default(),
             placeholder: Placeholder::default(),
             thumbnail: Thumbnail::default(),
+            panel: Panel::default(),
         }
     }
 }
@@ -465,6 +511,7 @@ impl Metrics {
         self.frame.apply(&patch.frame);
         self.placeholder.apply(&patch.placeholder);
         self.thumbnail.apply(&patch.thumbnail);
+        self.panel.apply(&patch.panel);
     }
 }
 
@@ -484,6 +531,7 @@ pub struct MetricsPatch {
     pub frame: FramePatch,
     pub placeholder: PlaceholderPatch,
     pub thumbnail: ThumbnailPatch,
+    pub panel: PanelPatch,
 }
 
 metrics_group! {

@@ -18,8 +18,9 @@ use serde::Deserialize;
 
 pub use crate::metrics::{
     Animations, AnimationsPatch, Bar, BarPatch, Calendar, CalendarPatch, Dock, DockPatch, Flash,
-    FlashPatch, Frame, FramePatch, Launcher, LauncherPatch, Metrics, MetricsPatch, Placeholder,
-    PlaceholderPatch, Popup, PopupPatch, Radii, Ring, RingPatch, Thumbnail, ThumbnailPatch,
+    FlashPatch, Frame, FramePatch, Launcher, LauncherPatch, Metrics, MetricsPatch, Panel,
+    PanelPatch, Placeholder, PlaceholderPatch, Popup, PopupPatch, Radii, Ring, RingPatch,
+    Thumbnail, ThumbnailPatch,
 };
 pub use crate::shape::Roundness;
 
@@ -520,6 +521,12 @@ pub struct Paints {
     pub indicator: Paint,
     /// The same indicator for a window that is not focused.
     pub indicator_inactive: Paint,
+    /// The filled part of a slider.
+    pub slider_fill: Paint,
+    /// The unfilled part of a slider.
+    pub slider_track: Paint,
+    /// The knob on a slider.
+    pub slider_knob: Paint,
     /// Scrollbar track and thumb.
     pub scrollbar_track: Paint,
     /// Scrollbar thumb.
@@ -546,6 +553,9 @@ impl PaintConfig {
             placeholder: pick(&self.placeholder, &user.placeholder),
             today: pick(&self.today, &user.today),
             indicator: pick(&self.indicator, &user.indicator),
+            slider_fill: pick(&self.slider_fill, &user.slider_fill),
+            slider_track: pick(&self.slider_track, &user.slider_track),
+            slider_knob: pick(&self.slider_knob, &user.slider_knob),
             scrollbar_track: pick(&self.scrollbar_track, &user.scrollbar_track),
             scrollbar_thumb: pick(&self.scrollbar_thumb, &user.scrollbar_thumb),
             button: pick(&self.button, &user.button),
@@ -569,6 +579,9 @@ pub struct PaintConfig {
     pub placeholder: Option<PaintSpec>,
     pub today: Option<PaintSpec>,
     pub indicator: Option<PaintSpec>,
+    pub slider_fill: Option<PaintSpec>,
+    pub slider_track: Option<PaintSpec>,
+    pub slider_knob: Option<PaintSpec>,
     pub scrollbar_track: Option<PaintSpec>,
     pub scrollbar_thumb: Option<PaintSpec>,
     pub button: Option<PaintSpec>,
@@ -984,6 +997,9 @@ impl Theme {
                 today: Paint::Colour(calendar_today),
                 indicator: Paint::Colour(indicator),
                 indicator_inactive: Paint::Colour(indicator_inactive),
+                slider_fill: Paint::Colour(accent),
+                slider_track: Paint::Colour(bar_foreground.with_alpha(0x28)),
+                slider_knob: Paint::Colour(bar_foreground),
                 scrollbar_track: Paint::Colour(scrollbar_track),
                 scrollbar_thumb: Paint::Colour(scrollbar_thumb),
                 button: Paint::Colour(bar_foreground),
@@ -1096,6 +1112,17 @@ impl Theme {
                 config.indicator_inactive.as_ref(),
                 self.indicator_inactive,
                 "indicator-inactive",
+            )?,
+            slider_fill: shader(config.slider_fill.as_ref(), self.accent, "slider-fill")?,
+            slider_track: shader(
+                config.slider_track.as_ref(),
+                self.bar_foreground.with_alpha(0x28),
+                "slider-track",
+            )?,
+            slider_knob: shader(
+                config.slider_knob.as_ref(),
+                self.bar_foreground,
+                "slider-knob",
             )?,
             scrollbar_track: shader(
                 config.scrollbar_track.as_ref(),
