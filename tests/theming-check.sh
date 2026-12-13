@@ -125,6 +125,11 @@ render "$base
 [theme.metrics.radii]
 frame = 0.0
 " "$WORK/radius-frame.png"
+render "$base
+
+[theme.metrics]
+icon_radius = 0.5
+" "$WORK/icon.png"
 
 compare() {
     a=$1; b=$2; label=$3
@@ -150,3 +155,4 @@ compare "$WORK/a-window.png" "$WORK/roundness-window.png" "corner curve (window 
 compare "$WORK/a-launcher.png" "$WORK/radius-launcher-launcher.png" "launcher corner radius"
 compare "$WORK/a.png" "$WORK/radius-bar.png" "bar corner radius"
 compare "$WORK/a-window.png" "$WORK/radius-frame-window.png" "frame corner radius"
+compare "$WORK/a-launcher.png" "$WORK/icon-launcher.png" "icon rounding (launcher rows)"

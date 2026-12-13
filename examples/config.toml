@@ -104,6 +104,7 @@ name = "maverick"
 # an absent one follows [decorations] corner_radius.
 # [theme.metrics]
 # roundness = 2.65
+# icon_radius = 0.35   # corner cut into app icons, as a fraction of their side
 # [theme.metrics.radii]
 # bar = 0.0          # the bar itself; 0 is flush with its edge
 # launcher = 12.0

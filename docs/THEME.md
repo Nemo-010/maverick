@@ -146,13 +146,35 @@ keeps the look it had, and a theme can detach one surface without touching the
 rest. Setting `0.0` explicitly makes that surface square; the shipped
 `theme.toml` leaves these commented out for exactly that reason.
 
-Two surfaces round by fraction rather than by length, because their size is not
-fixed: a bar item's hover pill by `[metrics.bar] hover_radius` (a fraction of the
-pill's short side, `0.5` is a capsule) and a selected cascade row by
-`[metrics.popup] selection_radius` (a fraction of the row height).
+Three surfaces round by fraction rather than by length, because their size is
+not fixed: a bar item's hover pill by `[metrics.bar] hover_radius` (a fraction of
+the pill's short side, `0.5` is a capsule), a selected cascade row by
+`[metrics.popup] selection_radius` (a fraction of the row height), and every
+application icon by `[metrics] icon_radius` (below).
 
-The dock's hover pill and the icon tiles are full-box squircles: the box *is*
-the radius, so `roundness` is what shapes them.
+The dock's hover pill and the no-icon placeholder tile are full-box squircles:
+the box *is* the radius, so `roundness` is what shapes them.
+
+### Icons
+
+`[metrics] icon_radius` cuts a corner into application icons, as a fraction of
+the icon's short side: `0.0` — the default, and what the shipped theme uses —
+leaves the artwork exactly as the icon theme ships it, and `0.5` is a capsule.
+
+It applies to icons that are square artwork: launcher result rows, dock items,
+tray items and window previews. It deliberately does not apply to symbolic
+glyphs — the Wi-Fi, volume and battery indicators, the start logo, the title-bar
+button glyphs — which are drawn shapes in the palette's own colours rather than
+pictures with a corner to cut.
+
+The cut is a multiply, done once when an icon is loaded rather than once per
+frame: the mask is a squircle built with the same `roundness` as everything
+else, cached per icon box, and the loader caches the cut raster. A theme that
+changes the rounding drops that cache, so a reload takes effect immediately.
+
+Window decorations take the shape from the two controls above — `radii.frame`
+for the radius and `roundness` for the curve — and the title-bar button hover is
+a full-box squircle, so the curve is what shapes it too.
 
 Window frames keep `[decorations] corner_radius` as their user-facing control.
 An explicit `[metrics.radii] frame` overrides it, and with neither set the
