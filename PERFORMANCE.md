@@ -390,6 +390,155 @@ AM-GUI take the full work area because their decoration lives in the client.
 The same path handles both, and none of the toolkits produces the old
 multi-second sync stall.
 
+## Interactive paths: what the loop was doing per event
+
+The first round of work on this profile (`2268e1b` and the damage pipeline)
+made the *frame* cheap. This round looks at everything a WM does **between**
+frames: what runs on every loop pass, how many round trips a window costs, and
+which pixels are re-rasterised for a change that is two glyphs wide.
+
+Measured with `tests/bench-paths.sh`, not wall clock: every scenario performs a
+fixed number of operations (a drag of 540 pointer motions, 8 window opens and
+closes, 20 maximise toggles, 8 keystroke cycles, 12 workspace switches), and
+CPU is the WM process's own runtime, so the drivers and their process spawn
+cost are excluded. Medians of 5 interleaved runs of both binaries, Xvfb
+1600x900x24. `frames` is the number of distinct frames the capture saw, and
+`gap50` the median interval between them.
+
+```sh
+cargo build --release --locked
+cp target/release/maverick /tmp/maverick-new
+git stash && cargo build --release --locked && cp target/release/maverick /tmp/maverick-old && git stash pop
+tests/bench-paths.sh /tmp/maverick-old /tmp/maverick-new 5
+tests/render-compare.sh /tmp/maverick-old /tmp/maverick-new /tmp/render-check
+```
+
+| Scenario | Before (ms) | After (ms) | Change |
+|---|---:|---:|---:|
+| Drag, 540 motions | 82.1 | 22.4 | **−73%** |
+| Resize, 4 corner drags | 77.1 | 46.5 | **−40%** |
+| Maximise/restore, 20 toggles | 93.8 | 57.0 | **−39%** |
+| 8 window opens and closes | 106.3 | 62.2 | **−42%** |
+| Launcher, 8 keystroke cycles | 83.6 | 28.2 | **−66%** |
+| Launcher hover sweep | 84.0 | 25.4 | **−70%** |
+| 12 workspace switches | 47.1 | 23.6 | **−50%** |
+| Calendar open and hover | 29.4 | 13.7 | **−53%** |
+| Idle, 5 s | 2.0 | 0.7 | **−65%** |
+
+Median frame interval and frame counts are unchanged in every scenario, and
+the rendering is pixel-identical: `tests/render-compare.sh` reports "identical"
+for the same four states (desktop, focused window, open launcher, open
+calendar) at 1x and at 2x.
+
+### The periodic tick was the per-event tax
+
+`Bar::tick` runs on every pass through the event loop, which during a drag is
+sixty times a second. Ablating its parts one at a time showed 0.41 ms of WM
+CPU per drag motion, of which almost all was module polling:
+
+- The Wi-Fi/Bluetooth indicator walked `/sys/class/net`, `stat`ed the adapter
+  and read every rfkill switch **on every pass**. It now polls every two
+  seconds; a setting toggle is still reflected on the next pass after that.
+- The clock ran `strftime` for a string the default `%a %d %b %H:%M` can only
+  change once a minute. The finest unit in the format now decides the cadence,
+  so it is formatted once a minute.
+- The Ethernet indicator rescanned the interface list every second; every two.
+- Sound forked `pactl` twice a second forever when no mixer answered. While it
+  is unavailable it retries every 15 s.
+
+Idle went from 0.86 ms per second to 0.14 ms, and a drag motion from 0.41 ms to
+0.05 ms.
+
+### Animations were redrawn per event, not per frame
+
+Every pulse and flash used to be redrawn on each loop pass. While uploads cost
+a synchronisation, that was self-limiting; once MIT-SHM completion events
+replaced the synchronisation (below), each upload woke the loop, which drew
+another frame, which uploaded again — a pulse ran at whatever rate the server
+answered. All animation now shares one 16.7 ms frame deadline, and the poll
+timeout is the time *remaining* until that deadline instead of a flat 16 ms
+(which woke a fraction early and had the deadline skip every other frame).
+
+### Round trips on window paths
+
+- A new window cost seven blocking property reads (title, class, type, size
+  hints, Motif hints, transient-for, sync counter) plus its attributes and
+  geometry. Those are now two pipelined batches, and the synthetic
+  `ConfigureNotify` the ICCCM asks for is no longer waited on.
+- Whether a client publishes `_NET_WM_SYNC_REQUEST_COUNTER` was re-read from
+  the server on **every** geometry change, including maximise and fullscreen
+  where the answer is discarded. It is recorded once when the window is
+  managed.
+
+### MIT-SHM: completion events instead of a synchronisation
+
+A shared-memory segment must not be refilled until the server has read it. The
+pool learned that by calling `XSync`, and because a 60 Hz animation uploads the
+same strip size every frame, that was a round trip per frame — measured at
+0.4 ms each, on Xvfb, in the middle of the animation. `ShmPutImage` now asks
+for a completion event, the loop releases the segment when it arrives, and the
+pool keeps a second segment of a size that is in use (within an 8 MiB budget).
+The strip upload went from 0.41 ms to 0.02 ms per frame.
+
+Eviction now drops the smallest idle segment, so a wallpaper's multi-megabyte
+segment is not destroyed to make room for a title strip, and a segment the
+server may still be reading is never destroyed.
+
+### The launcher
+
+Four costs, none of them in the ranking maths:
+
+- **Every keystroke repainted the bar as well as the launcher** (~43k pixels of
+  diff and upload for a change that only touched the launcher).
+- **A missing icon was searched for on disk on every frame.** Four entries
+  without an icon in this environment cost 11 ms of `/sys`-style theme
+  directory walking *per frame*. Negative results and the fallback tile are now
+  cached per menu instance, and the tile is cached per initial, size and
+  accent.
+- **The frame allocated 400 KiB per keystroke** and re-rasterised the
+  background artwork, the alphabet column and the surface outline — the
+  outline is an anti-aliased gradient stroke over the whole surface. The static
+  chrome is rasterised once into a cached layer, and the draw buffer is swapped
+  with the damage baseline instead of allocated.
+- **Ranking rebuilt lowercased and folded fields for every entry on every
+  keystroke** (about ten allocations each) and ran Levenshtein against every
+  word of every entry. Those fields are prepared once when the index is loaded,
+  and the fuzzy pass is skipped when a direct match already scores above
+  anything fuzzy matching could reach — an exact equivalence, checked against
+  the previous implementation over 30 entries and 39 queries.
+
+### Text and icon blending
+
+`/ 255` with a runtime alpha compiles to a real 32-bit divide, in the innermost
+loop of every glyph, icon and decoration blit. It is now a multiply-shift that
+is exact over the whole range (`div255`, with a unit test that checks every
+input against the division, so the rendered bytes do not change), the
+premultiplied colour for each coverage value is computed once per `text.draw`
+instead of per pixel, and `blit` clips once and lifts its opacity factor out of
+the loop which it used to branch on per pixel.
+
+This is used by every surface, so its effect is inside the table above rather
+than measured on its own. The one figure that isolates it: with the same
+damage uploads and the same frames, `Menu::draw` went from 0.62 ms to 0.42 ms
+per frame between the first and last rounds of this work, the rest being the
+cached chrome above it.
+
+### What is left
+
+- The decoration's side bands are now filled by the server (`ClearArea`), but
+  the outline columns and corner arcs are still uploaded as pixels on every
+  pulse frame; that is 0.2 ms of the 0.9 ms a pulse frame costs.
+- `paint_frame_edges` still runs on every pulse frame to erase the previous
+  ring, which at 4K means ten requests per frame.
+- Open/close is the only scenario whose tail frame interval moved (p95
+  16.9 → 25.0 ms). It is a single frame: both binaries show the same 130 ms
+  gaps where the capture itself falls behind, and one frame per run arriving at
+  25 ms instead of 17 ms is enough to move a 95th percentile over ~150 frames.
+  The median interval and the frame count are unchanged. A window still does
+  its layout and decoration work before its first animation frame.
+- The dock still repaints the whole strip on hover (a full `PutImage`), where
+  the bar and the launcher already upload damage rectangles.
+
 ## Known limits
 
 - Xvfb is software only and the FPS figures are capture-derived, not panel
