@@ -2509,9 +2509,20 @@ pub fn fill_rect_opacity(
     if factor == 0 {
         return;
     }
-    let scale = |channel: u8| -> u8 { div255(u32::from(channel) * factor) as u8 };
-    let (r, g, b) = (scale(colour.r), scale(colour.g), scale(colour.b));
-    let a = scale(colour.a);
+    // The colour is straight alpha, so it has to be premultiplied by its own
+    // alpha before it is added to the destination. Scaling by `opacity` alone
+    // made every semi-transparent paint draw at nearly full strength: a
+    // `#d8dee920` divider came out as a bright line instead of a faint one.
+    let a = div255(u32::from(colour.a) * factor);
+    if a == 0 {
+        return;
+    }
+    let premultiply = |channel: u8| -> u8 { div255(u32::from(channel) * a) as u8 };
+    let (r, g, b) = (
+        premultiply(colour.r),
+        premultiply(colour.g),
+        premultiply(colour.b),
+    );
 
     // Premultiplied source over the destination, row by row.
     let canvas_width = usize::from(canvas.width);
@@ -2533,14 +2544,13 @@ pub fn fill_rect_opacity(
         let base = (py * canvas_width + left) * 4;
         for column in 0..(right - left) {
             let at = base + column * 4;
-            let inv = 255 - u32::from(a);
+            let inv = 255 - a;
             canvas.data[at] = (u32::from(r) + div255(u32::from(canvas.data[at]) * inv)) as u8;
             canvas.data[at + 1] =
                 (u32::from(g) + div255(u32::from(canvas.data[at + 1]) * inv)) as u8;
             canvas.data[at + 2] =
                 (u32::from(b) + div255(u32::from(canvas.data[at + 2]) * inv)) as u8;
-            canvas.data[at + 3] =
-                (u32::from(a) + div255(u32::from(canvas.data[at + 3]) * inv)) as u8;
+            canvas.data[at + 3] = (a + div255(u32::from(canvas.data[at + 3]) * inv)) as u8;
         }
     }
 }
@@ -2559,15 +2569,11 @@ fn gradient_shader(
     opacity: f32,
 ) -> Option<tiny_skia::Shader<'static>> {
     let factor = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+    // Straight alpha, with only the alpha scaled: the gradient shader
+    // premultiplies by it, so scaling the channels too would square it.
     let scale = |colour: Rgba| -> tiny_skia::Color {
         let a = div255(u32::from(colour.a) * factor) as u8;
-        let premultiply = |channel: u8| div255(div255(u32::from(channel) * factor) * u32::from(a));
-        tiny_skia::Color::from_rgba8(
-            premultiply(colour.r) as u8,
-            premultiply(colour.g) as u8,
-            premultiply(colour.b) as u8,
-            a,
-        )
+        tiny_skia::Color::from_rgba8(colour.r, colour.g, colour.b, a)
     };
 
     // The gradient axis runs through the centre of the box along `angle`.
@@ -2620,17 +2626,16 @@ pub fn paint_linear_gradient(
 
 fn fill_path_colour(canvas: &mut Raster, path: &tiny_skia::Path, colour: Rgba, opacity: f32) {
     let factor = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let scale = |channel: u8| div255(u32::from(channel) * factor) as u8;
-    let a = scale(colour.a);
+    // Only the alpha is scaled. `Color` is straight alpha and the renderer
+    // premultiplies by it, so scaling the channels here as well premultiplied
+    // twice: a 16% selection tint came out at about 1/255 and was invisible.
+    let a = div255(u32::from(colour.a) * factor) as u8;
     if a == 0 {
         return;
     }
     let mut paint = tiny_skia::Paint::default();
     paint.set_color(tiny_skia::Color::from_rgba8(
-        scale(colour.r),
-        scale(colour.g),
-        scale(colour.b),
-        a,
+        colour.r, colour.g, colour.b, a,
     ));
     paint.anti_alias = true;
     let Some(mut pixmap) = canvas.pixmap() else {
@@ -3285,6 +3290,142 @@ mod fit_tests {
         // The left and right of a letterboxed box are transparent, not black.
         let mid = (u32::from(contained.height) / 2) * u32::from(contained.width) * 4;
         assert_eq!(contained.data[mid as usize + 3], 0, "letterbox is clear");
+    }
+}
+
+#[cfg(test)]
+mod fill_tests {
+    use super::*;
+
+    fn pixel(raster: &Raster, x: u16, y: u16) -> [u8; 4] {
+        let at = (usize::from(y) * usize::from(raster.width) + usize::from(x)) * 4;
+        [
+            raster.data[at],
+            raster.data[at + 1],
+            raster.data[at + 2],
+            raster.data[at + 3],
+        ]
+    }
+
+    #[test]
+    fn a_semi_transparent_colour_is_premultiplied_before_it_is_added() {
+        // Half-opacity red over black must be half red, not full red. This is
+        // the bug that made a `#d8dee920` divider a bright line.
+        let mut canvas = Raster::new(4, 4);
+        fill_rect_opacity(
+            &mut canvas,
+            0,
+            0,
+            4,
+            4,
+            Rgba::parse("#ff000080").unwrap(),
+            1.0,
+        );
+        let [r, g, b, a] = pixel(&canvas, 1, 1);
+        assert!((r as i16 - 128).abs() <= 1, "red is half strength, got {r}");
+        assert_eq!((g, b), (0, 0));
+        assert!((a as i16 - 128).abs() <= 1, "alpha is half, got {a}");
+    }
+
+    #[test]
+    fn a_faint_colour_stays_faint() {
+        // `bar_foreground` at 0x20 over a dark panel: barely visible, which is
+        // what a divider is for.
+        let mut canvas = Raster::new(4, 4);
+        for px in canvas.data.chunks_exact_mut(4) {
+            px.copy_from_slice(&[16, 20, 24, 255]);
+        }
+        fill_rect_opacity(
+            &mut canvas,
+            0,
+            0,
+            4,
+            4,
+            Rgba::parse("#d8dee920").unwrap(),
+            1.0,
+        );
+        let [r, _, _, _] = pixel(&canvas, 1, 1);
+        assert!(
+            r < 60,
+            "a 12% colour over a dark panel must stay dark, got {r}"
+        );
+    }
+
+    #[test]
+    fn an_opaque_colour_ignores_the_alpha_path() {
+        let mut canvas = Raster::new(4, 4);
+        fill_rect_opacity(
+            &mut canvas,
+            0,
+            0,
+            4,
+            4,
+            Rgba::parse("#204080").unwrap(),
+            1.0,
+        );
+        assert_eq!(pixel(&canvas, 1, 1), [0x20, 0x40, 0x80, 0xff]);
+    }
+
+    #[test]
+    fn a_painted_shape_honours_its_opacity_once() {
+        // The bug this guards: `set_color` takes straight alpha and the
+        // renderer premultiplies, so scaling the channels too made a 16%
+        // highlight about 1/255 and invisible.
+        let mut theme_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../themes/maverick");
+        if !theme_dir.is_dir() {
+            theme_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("themes/maverick");
+        }
+        let config = ThemeConfig {
+            name: theme_dir.display().to_string(),
+            ..ThemeConfig::default()
+        };
+        let theme = Theme::load(&config, 12, true).expect("theme");
+
+        let mut canvas = Raster::new(40, 40);
+        for px in canvas.data.chunks_exact_mut(4) {
+            px.copy_from_slice(&[0, 0, 0, 255]);
+        }
+        let path = squircle_rect(0.0, 0.0, 40.0, 40.0, theme.roundness()).expect("path");
+        // 16% of the accent over black must be clearly visible, not a rounding
+        // error: roughly 16% of the accent's own channels.
+        theme.paint_path(
+            &mut canvas,
+            (0.0, 0.0, 40.0, 40.0),
+            &path,
+            &Paint::Colour(theme.accent),
+            theme.accent,
+            0.16,
+        );
+        let [r, _, b, _] = pixel(&canvas, 20, 20);
+        let expected_r = (u32::from(theme.accent.r) * 41 / 255) as u8;
+        let expected_b = (u32::from(theme.accent.b) * 41 / 255) as u8;
+        assert!(
+            r.abs_diff(expected_r) <= 3,
+            "red {r} should be about {expected_r}"
+        );
+        assert!(
+            b.abs_diff(expected_b) <= 3,
+            "blue {b} should be about {expected_b}"
+        );
+    }
+
+    #[test]
+    fn opacity_multiplies_the_colours_own_alpha() {
+        // 50% colour at 50% opacity is 25% coverage.
+        let mut canvas = Raster::new(4, 4);
+        fill_rect_opacity(
+            &mut canvas,
+            0,
+            0,
+            4,
+            4,
+            Rgba::parse("#ffffff80").unwrap(),
+            0.5,
+        );
+        let [r, _, _, a] = pixel(&canvas, 1, 1);
+        assert!((r as i16 - 64).abs() <= 2, "quarter strength, got {r}");
+        assert!((a as i16 - 64).abs() <= 2, "quarter alpha, got {a}");
     }
 }
 

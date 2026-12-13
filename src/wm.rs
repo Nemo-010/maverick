@@ -305,6 +305,8 @@ fn config_mtimes() -> (Option<SystemTime>, Option<SystemTime>) {
 
 impl Wm {
     pub fn new(config: Config) -> Result<Self> {
+        // Read before `config` is moved into the struct below.
+        let sound_ceiling = sound_ceiling(&config);
         let mut x11 = X11::connect()?;
         x11.acquire_wm()?;
         if let Err(err) = maverick_ui::display::apply(&x11.conn, x11.root, true) {
@@ -403,7 +405,7 @@ impl Wm {
             frame_override,
             last_animation_count: 0,
             network: Some(crate::network::NetworkHost::start()),
-            sound: Some(crate::sound::SoundHost::start()),
+            sound: Some(crate::sound::SoundHost::start_with_ceiling(sound_ceiling)),
             wallpaper: crate::wallpaper::WallpaperState::default(),
             caffeine: crate::caffeine::Caffeine::default(),
             arrange_pending: false,
@@ -4924,6 +4926,22 @@ pub struct BarContext {
 pub struct FocusInfo {
     pub title: String,
     pub class: String,
+}
+
+/// The loudest the volume slider may ask for, from
+/// `[bar.module_options.sound] max_volume`.
+///
+/// Unity gain unless the user asks for more: a slider that silently reaches
+/// 150% can blow a speaker with one drag, so overdrive is opt-in.
+fn sound_ceiling(config: &Config) -> u8 {
+    let requested = config
+        .bar
+        .module_options
+        .get("sound")
+        .and_then(|value| value.get("max_volume"))
+        .and_then(|value| value.as_integer())
+        .unwrap_or(100);
+    requested.clamp(1, 150) as u8
 }
 
 fn workspace_name(index: u32) -> &'static str {

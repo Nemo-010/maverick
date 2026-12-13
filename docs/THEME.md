@@ -165,7 +165,7 @@ used, exactly like `[bar] height` and `[decorations] title_height`.
 | `metrics.frame` | fallback radius, title font scale and floor, title inset, pin underline, button glyph proportions, rim width, pulse thickness/inset/fade/widths, button opacities, corner arc margin |
 | `metrics.placeholder` | initial letter scale |
 | `metrics.thumbnail` | window preview size, title row, padding, font |
-| `metrics.panel` | the volume and network panels: width, header and row heights, fonts, value column, slider track height and knob radius, row inset, slider opacities |
+| `metrics.panel` | the volume and network panels: width, header, row, separator and section-heading heights, heading font and gap, fonts, value column, label share, slider track height and knob radius, row inset, slider opacities, and `max_volume` (the slider's ceiling, 100 = unity gain) |
 
 `[bar] font`, `font_size`, `height` and `margin` and the `[decorations]` sizes
 are configuration rather than theme, because they describe the layout the user

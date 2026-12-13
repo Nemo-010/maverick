@@ -46,9 +46,12 @@ modules = ["start", "appmenu", "workspaces", "spacer", "dock", "spacer", "tray",
 format = "%a %d %b %H:%M"
 
 # The sound module reads its backend from what the machine has (wpctl, then
-# pactl, then amixer) and updates it on its own thread; there is nothing to
-# configure for the common case. Clicking it opens a panel with one slider per
-# output and one per application that is playing.
+# pactl, then amixer) and updates it on its own thread. Clicking it opens a panel
+# with one slider per output and one per application that is playing.
+[bar.module_options.sound]
+# The loudest the sliders may ask for. 100 is unity gain; raise it to allow
+# overdrive up to 150 on a sound server that supports it.
+max_volume = 100
 
 [bar.module_options.launcher]
 # Show application icons on the left of launcher rows. Default: true.
