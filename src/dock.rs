@@ -389,7 +389,8 @@ impl Dock {
         let mut out = Vec::with_capacity(self.items.len());
         for index in 0..self.items.len() {
             let item = self.items[index].clone();
-            let raster = match self.item_icon(x11, &item, size) {
+            self.icons.set_rounding(theme);
+            let raster = match self.item_icon(theme, x11, &item, size) {
                 Some(raster) => raster,
                 None => {
                     let initial = first_letter(&item.title);
@@ -406,14 +407,20 @@ impl Dock {
     /// override a valid desktop icon makes one app appear with another app's
     /// icon after a dock rebuild. Unmatched windows still use their own icon
     /// first, then fall back to a themed icon by class.
-    fn item_icon(&mut self, x11: &X11, item: &Item, size: u16) -> Option<Raster> {
+    fn item_icon(
+        &mut self,
+        theme: &crate::theme::Theme,
+        x11: &X11,
+        item: &Item,
+        size: u16,
+    ) -> Option<Raster> {
         let themed = item
             .icon
             .as_deref()
-            .and_then(|name| self.icons.themed(name, size));
+            .and_then(|name| self.icons.themed(Some(theme), name, size));
         let window = item
             .window
-            .and_then(|window| self.icons.window_icon(x11, window, size));
+            .and_then(|window| self.icons.window_icon(Some(theme), x11, window, size));
 
         if item.desktop.is_some() {
             themed.or(window)
@@ -697,7 +704,8 @@ impl Dock {
         for index in 0..self.items.len() {
             let item = self.items[index].clone();
 
-            let raster = match self.item_icon(&wm.x11, &item, self.icon_px) {
+            self.icons.set_rounding(&wm.theme);
+            let raster = match self.item_icon(&wm.theme, &wm.x11, &item, self.icon_px) {
                 Some(raster) => raster,
                 None => {
                     let initial = first_letter(&item.title);

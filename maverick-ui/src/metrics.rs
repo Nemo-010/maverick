@@ -408,6 +408,12 @@ pub struct Metrics {
     /// The superellipse exponent every rounded corner is drawn and clipped
     /// with: 2.0 is an ellipse, 2.65 the Meego/N9 curve, higher values squarer.
     pub roundness: f64,
+    /// How much of an application icon's corner is cut away, as a fraction of
+    /// its short side: `0.0` (the default) leaves the artwork exactly as the
+    /// icon theme ships it, `0.5` is a capsule. Applied to application icons —
+    /// launcher rows, dock items, tray items and window previews — not to
+    /// symbolic glyphs, which are drawn shapes rather than square artwork.
+    pub icon_radius: f64,
     /// Corner radii per surface, in logical pixels.
     pub radii: Radii,
     pub bar: Bar,
@@ -425,6 +431,7 @@ impl Default for Metrics {
         Self {
             text_baseline: 0.36,
             roundness: 2.65,
+            icon_radius: 0.0,
             radii: Radii::default(),
             bar: Bar::default(),
             launcher: Launcher::default(),
@@ -446,6 +453,9 @@ impl Metrics {
         if let Some(value) = patch.roundness {
             self.roundness = value;
         }
+        if let Some(value) = patch.icon_radius {
+            self.icon_radius = value;
+        }
         self.radii.merge(&patch.radii);
         self.bar.apply(&patch.bar);
         self.launcher.apply(&patch.launcher);
@@ -464,6 +474,7 @@ impl Metrics {
 pub struct MetricsPatch {
     pub text_baseline: Option<f64>,
     pub roundness: Option<f64>,
+    pub icon_radius: Option<f64>,
     pub radii: Radii,
     pub bar: BarPatch,
     pub launcher: LauncherPatch,

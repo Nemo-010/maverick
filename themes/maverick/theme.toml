@@ -57,6 +57,10 @@ text_baseline = 0.36
 # 2.0 is an ellipse, 2.65 the Meego/N9 curve this theme is built on, higher
 # values push the shoulders towards a right angle.
 roundness = 2.65
+# Corner cut into application icons (launcher rows, dock and tray items), as a
+# fraction of the icon's short side. 0.0 leaves the artwork as the icon theme
+# ships it, which is what this theme wants.
+icon_radius = 0.0
 
 # Corner radii per surface, in logical pixels. An absent key follows
 # `[decorations] corner_radius` — the one value every surface shared before

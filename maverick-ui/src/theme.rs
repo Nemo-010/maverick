@@ -222,6 +222,10 @@ struct ThemeColors {
     calendar_today: Option<String>,
 }
 
+/// The identity of a cached icon mask: the box, the corner fraction in
+/// thousandths and the curve in bits.
+type MaskKey = (u16, u16, u32, u64);
+
 /// A rasterised image, premultiplied RGBA8, ready for `put_image`.
 #[derive(Debug, Clone)]
 pub struct Raster {
@@ -532,6 +536,10 @@ pub struct Theme {
     /// live in `shared_order` for the same bounded-LRU reason as `cache_order`.
     shared: std::cell::RefCell<HashMap<(String, u16, u16), std::rc::Rc<Raster>>>,
     shared_order: std::cell::RefCell<VecDeque<(String, u16, u16)>>,
+    /// Squircle coverage masks for icon rounding, keyed by box and curve.
+    /// Building one is a path fill per icon size; the same size repeats for
+    /// every row of a launcher, so it is built once.
+    masks: std::cell::RefCell<HashMap<MaskKey, std::rc::Rc<Raster>>>,
     /// Painted surfaces: colours, gradients and assets, resolved once at load.
     pub paints: Paints,
     /// The `[paint]` entries the paints were resolved from, kept so a reload
@@ -909,6 +917,7 @@ impl Theme {
             shared_radius,
             shared: std::cell::RefCell::new(HashMap::new()),
             shared_order: std::cell::RefCell::new(VecDeque::new()),
+            masks: std::cell::RefCell::new(HashMap::new()),
             paint_config: config.paint.clone(),
             paints: Paints {
                 bar: Paint::Colour(bar_background),
@@ -1335,6 +1344,81 @@ impl Theme {
             }
             None => (f64::from(self.corner_radius) * scale).round().max(1.0) as u16,
         }
+    }
+
+    /// How much of an icon's corner is cut away, as a fraction of its short
+    /// side. Zero means the artwork is drawn exactly as the theme ships it.
+    pub fn radius_icon(&self) -> f32 {
+        self.metrics.icon_radius.clamp(0.0, 0.5) as f32
+    }
+
+    /// The coverage mask that rounds an icon box, or `None` when the theme
+    /// rounds nothing.
+    ///
+    /// A mask is white at full alpha inside the squircle and transparent
+    /// outside, antialiased on the curve, so multiplying an icon by its alpha
+    /// cuts the corner with the same curve the rest of the desktop uses.
+    pub fn icon_mask(&self, width: u16, height: u16) -> Option<std::rc::Rc<Raster>> {
+        let fraction = self.radius_icon();
+        if fraction <= 0.0 || width == 0 || height == 0 {
+            return None;
+        }
+        let roundness = self.roundness();
+        let key = (
+            width,
+            height,
+            (fraction * 1000.0).round() as u32,
+            roundness.clamped().to_bits(),
+        );
+        if let Some(cached) = self.masks.borrow().get(&key) {
+            return Some(cached.clone());
+        }
+
+        let (w, h) = (f32::from(width), f32::from(height));
+        let radius = w.min(h) * fraction;
+        let path = squircle_surface(0.0, 0.0, w, h, radius, roundness)?;
+        let mut mask = Raster::new(width, height);
+        {
+            let mut pixmap = mask.pixmap()?;
+            let mut paint = tiny_skia::Paint::default();
+            paint.set_color(tiny_skia::Color::from_rgba8(255, 255, 255, 255));
+            paint.anti_alias = true;
+            pixmap.fill_path(
+                &path,
+                &paint,
+                tiny_skia::FillRule::Winding,
+                tiny_skia::Transform::identity(),
+                None,
+            );
+        }
+
+        let mask = std::rc::Rc::new(mask);
+        self.masks.borrow_mut().insert(key, mask.clone());
+        Some(mask)
+    }
+
+    /// An icon with the theme's corner cut into it, or the same raster when the
+    /// theme rounds nothing.
+    ///
+    /// The raster is premultiplied, so scaling every channel by the mask's
+    /// alpha is the whole operation.
+    pub fn round_icon(&self, raster: &Raster) -> Option<Raster> {
+        let mask = self.icon_mask(raster.width, raster.height)?;
+        let mut out = raster.clone();
+        for (pixel, coverage) in out.data.chunks_exact_mut(4).zip(mask.data.chunks_exact(4)) {
+            let cover = u32::from(coverage[3]);
+            if cover == 255 {
+                continue;
+            }
+            if cover == 0 {
+                pixel.fill(0);
+                continue;
+            }
+            for channel in pixel.iter_mut() {
+                *channel = div255(u32::from(*channel) * cover) as u8;
+            }
+        }
+        Some(out)
     }
 
     /// A hovered bar item's pill radius, as a fraction of the pill's short side.
@@ -2812,6 +2896,84 @@ mod radius_tests {
         assert_eq!(theme.roundness(), Roundness(2.65));
         assert_eq!(Roundness(1.0).clamped(), 1.5, "flatter than an ellipse");
         assert_eq!(Roundness(99.0).clamped(), 12.0, "past a squarer shoulder");
+    }
+}
+
+#[cfg(test)]
+mod icon_rounding_tests {
+    use super::*;
+
+    fn theme_with_icons(icon_radius: f64) -> Theme {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../themes/maverick");
+        let config = ThemeConfig {
+            name: dir.display().to_string(),
+            metrics: MetricsPatch {
+                icon_radius: Some(icon_radius),
+                ..MetricsPatch::default()
+            },
+            ..ThemeConfig::default()
+        };
+        Theme::load(&config, 12, true).expect("the shipped theme loads")
+    }
+
+    fn solid(size: u16) -> Raster {
+        let mut raster = Raster::new(size, size);
+        for pixel in raster.data.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[200, 100, 50, 255]);
+        }
+        raster
+    }
+
+    fn alpha_at(raster: &Raster, x: u16, y: u16) -> u8 {
+        raster.data[(usize::from(y) * usize::from(raster.width) + usize::from(x)) * 4 + 3]
+    }
+
+    #[test]
+    fn the_default_theme_rounds_no_icon() {
+        // "The existing theme must be the default": with no icon radius the
+        // artwork is handed through untouched, corner pixels included.
+        let theme = theme_with_icons(0.0);
+        assert!(theme.icon_mask(32, 32).is_none());
+        assert!(theme.round_icon(&solid(32)).is_none());
+    }
+
+    #[test]
+    fn a_radius_cuts_the_corners_and_keeps_the_middle() {
+        let theme = theme_with_icons(0.35);
+        let rounded = theme.round_icon(&solid(32)).expect("rounds");
+
+        assert_eq!(alpha_at(&rounded, 0, 0), 0, "the corner is cut away");
+        assert_eq!(alpha_at(&rounded, 31, 0), 0);
+        assert_eq!(alpha_at(&rounded, 0, 31), 0);
+        assert_eq!(alpha_at(&rounded, 31, 31), 0);
+        assert_eq!(alpha_at(&rounded, 16, 16), 255, "the middle is untouched");
+        // The edges away from the corners stay.
+        assert_eq!(alpha_at(&rounded, 16, 0), 255);
+        assert_eq!(*rounded.data.first().unwrap(), 0, "the corner pixel clears");
+    }
+
+    #[test]
+    fn cutting_is_a_multiply_so_the_colour_keeps_its_hue() {
+        let theme = theme_with_icons(0.5);
+        let rounded = theme.round_icon(&solid(40)).expect("rounds");
+        // Every surviving pixel keeps the source's ratios.
+        for pixel in rounded.data.chunks_exact(4) {
+            if pixel[3] == 0 {
+                continue;
+            }
+            let alpha = u32::from(pixel[3]);
+            assert_eq!(u32::from(pixel[0]), 200 * alpha / 255, "red tracks alpha");
+            assert_eq!(u32::from(pixel[1]), 100 * alpha / 255, "green tracks alpha");
+            assert_eq!(u32::from(pixel[2]), 50 * alpha / 255, "blue tracks alpha");
+        }
+    }
+
+    #[test]
+    fn the_mask_is_cached_per_box_and_curve() {
+        let theme = theme_with_icons(0.35);
+        let first = theme.icon_mask(24, 24).expect("a mask");
+        let second = theme.icon_mask(24, 24).expect("the same mask");
+        assert!(std::rc::Rc::ptr_eq(&first, &second), "built once per size");
     }
 }
 

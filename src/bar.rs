@@ -1931,8 +1931,16 @@ impl Bar {
             return glyphs;
         }
 
+        // Application icons — the tray's, which are other applications' logos —
+        // take the theme's rounding. Symbolic glyphs further down do not: they
+        // are drawn shapes, not square artwork with a corner to cut.
         for module in &self.modules {
             for (name, raster) in module.glyphs(size) {
+                let raster = if name.starts_with("tray-") {
+                    wm.theme.round_icon(&raster).unwrap_or(raster)
+                } else {
+                    raster
+                };
                 glyphs.insert(name, raster);
             }
         }
@@ -3360,7 +3368,7 @@ impl Module for TrayModule {
                 .and_then(|(width, height, pixels)| {
                     crate::icons::from_rgba(pixels, *width, *height, size)
                 })
-                .or_else(|| cache.themed(&item.icon_name, size));
+                .or_else(|| cache.themed(None, &item.icon_name, size));
 
             if let Some(raster) = raster {
                 out.push((format!("tray-{index}"), raster));
@@ -5654,7 +5662,8 @@ impl Menu {
                     .next()
                     .map(|ch| ch.to_string())
                     .unwrap_or_default();
-                let icon = match self.icons.themed(&icon_name, icon_size) {
+                self.icons.set_rounding(theme);
+                let icon = match self.icons.themed(Some(theme), &icon_name, icon_size) {
                     Some(icon) => icon,
                     None => self.icons.placeholder(icon_size, theme, text, &initial),
                 };

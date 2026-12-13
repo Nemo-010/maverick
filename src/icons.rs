@@ -29,6 +29,11 @@ pub struct IconCache {
     /// `None` records a name that has no icon file, so a row without art does
     /// not walk the theme directories again on the next frame.
     cache: HashMap<(String, u16), Option<Raster>>,
+    /// The corner rounding the cached icons were cut with, as
+    /// `(fraction, curve)` in bits. The mask is applied when an icon is loaded,
+    /// not when it is drawn, so a row costs a multiply once instead of once per
+    /// frame; a theme change that moves either value drops the cache.
+    rounding: Option<(u32, u64)>,
     /// Fallback tiles, which depend on the accent colour and the initial.
     placeholders: HashMap<(String, u16, String), Raster>,
     roots: Vec<PathBuf>,
@@ -102,8 +107,35 @@ impl IconCache {
 
         Self {
             cache: HashMap::new(),
+            rounding: None,
             placeholders: HashMap::new(),
             roots,
+        }
+    }
+
+    /// Follow the theme's icon rounding.
+    ///
+    /// Called before an icon is asked for; it is a comparison on the common
+    /// path, and only a theme that changes the rounding drops the cached art.
+    pub fn set_rounding(&mut self, theme: &crate::theme::Theme) {
+        let wanted = (theme.radius_icon() > 0.0).then(|| {
+            (
+                (theme.radius_icon() * 1000.0).round() as u32,
+                theme.roundness().clamped().to_bits(),
+            )
+        });
+        if self.rounding == wanted {
+            return;
+        }
+        self.rounding = wanted;
+        self.cache.clear();
+    }
+
+    /// Cut the theme's corner into an icon, if the theme asks for one.
+    fn round(&self, raster: Raster, theme: Option<&crate::theme::Theme>) -> Raster {
+        match theme {
+            Some(theme) => theme.round_icon(&raster).unwrap_or(raster),
+            None => raster,
         }
     }
 
@@ -121,7 +153,16 @@ impl IconCache {
     }
 
     /// Icon for a named application, sized for the target.
-    pub fn themed(&mut self, name: &str, size: u16) -> Option<Raster> {
+    ///
+    /// `theme` is `Some` wherever the icon is drawn as app artwork the theme
+    /// may round; the tray resolves icons in one pass and is rounded afterwards,
+    /// so it passes `None`.
+    pub fn themed(
+        &mut self,
+        theme: Option<&crate::theme::Theme>,
+        name: &str,
+        size: u16,
+    ) -> Option<Raster> {
         if name.is_empty() || size == 0 {
             return None;
         }
@@ -131,7 +172,9 @@ impl IconCache {
             return cached.clone();
         }
 
-        let raster = self.load_themed(name, size);
+        let raster = self
+            .load_themed(name, size)
+            .map(|raster| self.round(raster, theme));
 
         if self.cache.len() > 256 {
             self.cache.clear();
@@ -238,7 +281,13 @@ impl IconCache {
     /// by `width * height` ARGB values. The largest entry that is not larger than
     /// twice the target is used: a 512x512 icon scaled to 48 is both wasteful and
     /// worse looking than the 64x64 entry the application also shipped.
-    pub fn window_icon(&mut self, x11: &crate::x11::X11, window: u32, size: u16) -> Option<Raster> {
+    pub fn window_icon(
+        &mut self,
+        theme: Option<&crate::theme::Theme>,
+        x11: &crate::x11::X11,
+        window: u32,
+        size: u16,
+    ) -> Option<Raster> {
         if size == 0 {
             return None;
         }
@@ -264,7 +313,7 @@ impl IconCache {
 
         let values: Vec<u32> = reply.value32()?.collect();
         let (width, height, pixels) = best_icon(&values, u32::from(size) * 2)?;
-        let raster = raster_from_argb(pixels, width, height, size);
+        let raster = self.round(raster_from_argb(pixels, width, height, size), theme);
 
         if self.cache.len() > 256 {
             self.cache.clear();
@@ -695,7 +744,9 @@ mod tests {
         .unwrap();
 
         let mut cache = IconCache::new();
-        let icon = cache.themed(path.to_str().unwrap(), 32).expect("an icon");
+        let icon = cache
+            .themed(None, path.to_str().unwrap(), 32)
+            .expect("an icon");
 
         assert_eq!(icon.width, 32);
         std::fs::remove_file(path).unwrap();
