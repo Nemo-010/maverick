@@ -2,8 +2,11 @@
 # Checks that theme settings actually reach the pixels.
 #
 # Renders the same UI with the built-in theme and with a config that changes a
-# palette colour, a gradient paint, a metric and an animation duration, then
-# confirms the pixels differ and that the report is explicit about what changed.
+# palette colour, a gradient paint, a metric, a corner radius, the corner curve
+# and an animation duration, then confirms the pixels differ and that the report
+# is explicit about what changed. Every case names the state the change is
+# visible in: a launcher radius only shows while the launcher is open, a frame
+# radius only with a window on screen.
 set -eu
 BIN="${1:?binary}"
 DISPLAY_NUM=":80"
@@ -23,11 +26,18 @@ render() {
     config=$1
     out=$2
     printf '%s\n' "$config" >"$WORK/config/maverick/config.toml"
-    rm -f "$out" "$out-launcher.png"
+    rm -f "$out" "${out%.png}-launcher.png" "${out%.png}-flash.png" "${out%.png}-window.png"
     "$BIN" --log maverick=warn >"$WORK/log" 2>&1 &
     WM_PID=$!
     for _ in $(seq 1 200); do xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 0x && break; sleep 0.02; done
     sleep 1.2
+    # A window, so a frame's corners and its title strip are on screen.
+    xterm -T Themed -geometry 60x16+220+180 >/dev/null 2>&1 &
+    CLIENT_PID=$!
+    sleep 1.5
+    xdotool mousemove 700 700
+    sleep 0.4
+    snap "${out%.png}-window.png"
     # Hover a bar item so the hover pill is on screen, then open the launcher
     # so the menu surface and its rows are too.
     xdotool mousemove 20 14
@@ -49,6 +59,9 @@ render() {
     kill "$WM_PID" 2>/dev/null || true
     wait "$WM_PID" 2>/dev/null || true
     WM_PID=""
+    kill "$CLIENT_PID" 2>/dev/null || true
+    wait "$CLIENT_PID" 2>/dev/null || true
+    CLIENT_PID=""
     sleep 0.3
 }
 
@@ -92,6 +105,26 @@ render "$base
 [theme.animation]
 flash = { duration = 1000 }
 " "$WORK/anim.png"
+render "$base
+
+[theme.metrics]
+roundness = 2.0
+" "$WORK/roundness.png"
+render "$base
+
+[theme.metrics.radii]
+launcher = 2.0
+" "$WORK/radius-launcher.png"
+render "$base
+
+[theme.metrics.radii]
+bar = 10.0
+" "$WORK/radius-bar.png"
+render "$base
+
+[theme.metrics.radii]
+frame = 0.0
+" "$WORK/radius-frame.png"
 
 compare() {
     a=$1; b=$2; label=$3
@@ -112,3 +145,8 @@ compare "$WORK/a.png" "$WORK/gradient.png" "hover gradient"
 compare "$WORK/a.png" "$WORK/placeholder.png" "placeholder gradient"
 compare "$WORK/a-launcher.png" "$WORK/metrics-launcher.png" "launcher row height and font"
 compare "$WORK/a-flash.png" "$WORK/anim-flash.png" "animation duration"
+compare "$WORK/a-launcher.png" "$WORK/roundness-launcher.png" "corner curve (launcher)"
+compare "$WORK/a-window.png" "$WORK/roundness-window.png" "corner curve (window frame)"
+compare "$WORK/a-launcher.png" "$WORK/radius-launcher-launcher.png" "launcher corner radius"
+compare "$WORK/a.png" "$WORK/radius-bar.png" "bar corner radius"
+compare "$WORK/a-window.png" "$WORK/radius-frame-window.png" "frame corner radius"

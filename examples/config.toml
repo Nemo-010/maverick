@@ -98,6 +98,20 @@ name = "maverick"
 # hover = { from = "#4c9aff", to = "#2a6fd0", angle = 90.0 }
 # placeholder = { asset = "placeholder" }
 
+# Corner shape: one curve for the whole desktop, plus a radius per surface.
+# `roundness` is the superellipse exponent: 2.0 is an ellipse, 2.65 the Meego
+# squircle, higher values squarer shoulders. The radii are logical pixels, and
+# an absent one follows [decorations] corner_radius.
+# [theme.metrics]
+# roundness = 2.65
+# [theme.metrics.radii]
+# bar = 0.0          # the bar itself; 0 is flush with its edge
+# launcher = 12.0
+# calendar = 12.0
+# popup = 12.0
+# thumbnail = 12.0
+# frame = 12.0       # overrides [decorations] corner_radius for frames
+
 # Sizes and timings layer the same way: the built-in values, then the theme's
 # `theme.toml`, then these. See docs/THEME.md for every key.
 # [theme.metrics.launcher]

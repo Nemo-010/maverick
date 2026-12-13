@@ -99,11 +99,11 @@ used, exactly like `[bar] height` and `[decorations] title_height`.
 
 | Group | Covers |
 |---|---|
-| `metrics` | `text_baseline`, the fraction of a font size a baseline sits below its line centre |
-| `metrics.bar` | module padding, small-label font, glyph box, item gap, hover padding, workspace pill, start logo scale, indicator sizes, bar rim width, icon opacities (dim, off, muted, pinned), icon-to-label gap |
+| `metrics` | `text_baseline` (the fraction of a font size a baseline sits below its line centre) and `roundness` (the corner curve, below) |
+| `metrics.bar` | module padding, small-label font, glyph box, item gap, hover padding and `hover_radius`, workspace pill, start logo scale, indicator sizes, bar rim width, icon opacities (dim, off, muted, pinned), icon-to-label gap |
 | `metrics.launcher` | window width, visible rows, row and header heights, letter column (width, minimum, font, step, inset), search font, section and count scales, row icon and gap, caret, scrollbar, scroll gutter |
 | `metrics.calendar` | cell width, padding, header, weekday and row heights, arrow buttons, day and label fonts, weeks, today pill insets |
-| `metrics.popup` | row and separator heights, padding, font, arrow width, minimum width, selection pill radius and insets, mnemonic underline |
+| `metrics.popup` | row and separator heights, padding, font, arrow width, minimum width, `selection_radius` and insets, mnemonic underline |
 | `metrics.dock` | item gap, hover padding, padding, marker size and minimum, badge font, padding, outline, plus stroke, overflow threshold |
 | `metrics.frame` | fallback radius, title font scale and floor, title inset, pin underline, button glyph proportions, rim width, pulse thickness/inset/fade/widths, button opacities, corner arc margin |
 | `metrics.placeholder` | initial letter scale |
@@ -112,6 +112,52 @@ used, exactly like `[bar] height` and `[decorations] title_height`.
 `[bar] font`, `font_size`, `height` and `margin` and the `[decorations]` sizes
 are configuration rather than theme, because they describe the layout the user
 wants rather than the look of the artwork.
+
+## Shape (`[metrics] roundness`, `[metrics.radii]`)
+
+Two things decide what a corner looks like, and they are separate on purpose.
+
+**The curve.** `roundness` is the superellipse exponent `|x|^n + |y|^n = 1` used
+for every rounded corner in the desktop: 2.0 is a plain ellipse, 2.65 the
+Meego/N9 curve this theme is built on, and higher values push the shoulders
+towards a right angle. It is one value, not one per surface, because it is the
+shape language rather than a size.
+
+It is also the value the X shape clip and the drawn artwork share. A window is
+cut by a shape mask and its background and outline are drawn separately; if the
+two used different curves the corner would show a seam. Both read
+`theme.roundness()`, so they cannot drift, and a test renders both paths.
+
+**The radius.** `[metrics.radii]` sets a corner radius per surface, in logical
+pixels:
+
+| Key | Surface |
+|---|---|
+| `bar` | the bar window itself, including its shape clip. `0` (the default) is flush with its edge |
+| `launcher` | the launcher, rounded on the edge away from the bar |
+| `calendar` | the month view |
+| `popup` | a cascade level, rounded on whichever edges are not attached to its parent |
+| `thumbnail` | the window picker |
+| `frame` | window frames |
+
+An **absent** key follows `[decorations] corner_radius` — the single value every
+surface shared before radii were per-surface — so an existing configuration
+keeps the look it had, and a theme can detach one surface without touching the
+rest. Setting `0.0` explicitly makes that surface square; the shipped
+`theme.toml` leaves these commented out for exactly that reason.
+
+Two surfaces round by fraction rather than by length, because their size is not
+fixed: a bar item's hover pill by `[metrics.bar] hover_radius` (a fraction of the
+pill's short side, `0.5` is a capsule) and a selected cascade row by
+`[metrics.popup] selection_radius` (a fraction of the row height).
+
+The dock's hover pill and the icon tiles are full-box squircles: the box *is*
+the radius, so `roundness` is what shapes them.
+
+Window frames keep `[decorations] corner_radius` as their user-facing control.
+An explicit `[metrics.radii] frame` overrides it, and with neither set the
+frame falls back to `[metrics.frame] fallback_radius`, which is what a
+`corner_radius = 0` configuration has always done.
 
 ## Animation (`[animation]`)
 
@@ -147,10 +193,14 @@ and widt, and the alphas of the disc and the ring.
 tests/render-compare.sh old-binary new-binary /tmp/render 1
 
 # Every settings group reaches the pixels: colour, gradient paint, metric,
-# animation duration.
+# animation duration, corner curve, and the radius of the launcher, the bar and
+# a window frame.
 tests/theming-check.sh ./target/release/maverick
 ```
 
-The shipped `themes/maverick/theme.toml` spells out every default, and a unit
-test asserts that writing them out produces exactly the built-in values — so the
-file and the code cannot drift apart.
+The shipped `themes/maverick/theme.toml` spells out every default that is a
+fixed value, and a unit test asserts that writing them out produces exactly the
+built-in values — so the file and the code cannot drift apart. The per-surface
+radii are the exception and are commented out, because a value written there
+would pin a surface to that radius instead of inheriting
+`[decorations] corner_radius`.

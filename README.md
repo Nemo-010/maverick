@@ -205,6 +205,11 @@ colour, every size and every animation, with the defaults. In short:
   them for the bar, the menus, the title strips, the hover pill, the selection
   pill, the placeholder tile, today's date, the indicators, the scrollbar, the
   title buttons, the start logo and the pin.
+- **Shape** is one curve plus a radius per surface. `roundness` is the
+  superellipse exponent every rounded corner is drawn *and* clipped with, and
+  `[metrics.radii]` gives the bar, the launcher, the calendar, cascade levels,
+  the window picker and window frames independent radii; an absent one follows
+  `[decorations] corner_radius`, so an existing configuration looks unchanged.
 - **Sizes** are logical pixels multiplied by the output scale, grouped under
   `[metrics.bar]`, `[metrics.launcher]`, `[metrics.calendar]`, `[metrics.popup]`,
   `[metrics.dock]`, `[metrics.frame]`, `[metrics.placeholder]` and
