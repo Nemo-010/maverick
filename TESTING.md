@@ -119,6 +119,31 @@ in order:
 Run it locally before every rendering, bar, decoration or X11 upload change.
 CI runs it on every push.
 
+## 3a. Control panel input test
+
+```sh
+cargo build --release
+./tests/panel-input.sh ./target/release/maverick
+```
+
+The panels read a sound server this machine may not have, so the script puts a
+fake `pactl` on `PATH` that records what it was asked to set. It then opens the
+sound panel by clicking the bar, walks the rows to find the first one that
+answers with a volume command, and drags it to the right end. It asserts:
+
+- A click on a slider reaches the backend as `set-sink-volume` on the default
+  sink, with a volume in the row's range.
+- The drag ends near the panel's ceiling, so the knob, the mapping and the
+  command agree.
+- A click on a heading or a gap keeps the panel open, while a click on the
+  panel's background dismisses it.
+
+Row positions come from the theme's metrics, so the script does not hard-code a
+`y` that a metrics change would invalidate. Run it after touching the panel,
+the sliders, the sound monitor's command path, or the bar's hit testing: a
+`Bar::contains` that omits the panel and a monitor thread that only drained
+commands after an event both looked exactly like "the sliders do nothing".
+
 ## 4. Manual visual and interaction pass
 
 Start a disposable session:

@@ -149,6 +149,23 @@ shape when the theme ships no artwork, which is why the shipped theme and the
 built-in fallback look the same. An element that names an asset the theme does
 not ship falls back to its palette colour.
 
+### Control panels
+
+The volume and network panels are drawn from `[metrics.panel]` and four paints:
+`panel_background` behind the rows, `slider_track` for the empty part of a
+slider, `slider_fill` for the filled part and `slider_knob` for the handle. The
+track and the fill are both drawn in the same squircle as the knob, with the row
+height deciding the curve, so a round slider stays round at any scale and no
+theme has to ship shapes for it. `heading_height`, `heading_font_size` and
+`heading_gap` size the section headings that separate outputs from
+applications, and `label_share` caps the label column: a longer label is
+ellipsised instead of running under the slider.
+
+What the pointer does is fixed, not themed. Rows that respond take the hover
+wash and, for a slider, the hand cursor; a heading takes neither, and clicking
+one keeps the panel open because it is part of the panel, not the desktop behind
+it. Only a click on the panel's own background dismisses it.
+
 ## Sizes (`[metrics]`)
 
 All lengths are logical pixels, multiplied by the output's scale where they are

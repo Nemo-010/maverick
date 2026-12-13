@@ -446,10 +446,23 @@ CPU per drag motion, of which almost all was module polling:
   so it is formatted once a minute.
 - The Ethernet indicator rescanned the interface list every second; every two.
 - Sound forked `pactl` twice a second forever when no mixer answered. While it
-  is unavailable it retries every 15 s.
+  is unavailable it retries every 10 s.
 
 Idle went from 0.86 ms per second to 0.14 ms, and a drag motion from 0.41 ms to
 0.05 ms.
+
+### The sound monitor wakes for a command, not only for an event
+
+`pactl subscribe` removes the two forks per second the module used to spend, but
+the first version of it read the event stream inline on the monitor thread and
+drained the command queue only *after* a line arrived. A silent stream therefore
+held every command: clicking a slider in the panel queued the volume change and
+nothing applied it until something else happened on the sound server, so the
+panel looked dead. The stream is now pumped by its own thread onto the same
+channel the WM sends commands to, so the monitor blocks once, in `recv`, and
+wakes for whichever arrives first. A backend without a stream still uses
+`recv_timeout` at its polling cadence, and a stream that ends forces one read so
+the subscriber is only re-armed against a live sound server.
 
 ### Animations were redrawn per event, not per frame
 

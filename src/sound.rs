@@ -161,6 +161,23 @@ pub enum Command {
     SetDefaultSink { name: String },
 }
 
+/// What wakes the monitor thread.
+///
+/// Both the sound server's events and the WM's commands arrive on the same
+/// channel, so the thread blocks once and reacts to either straight away.
+/// Draining the commands only after the event stream produced a line left a
+/// click queued until something else happened on the sound server, which made
+/// every slider in the panel look dead: the click was heard, the monitor just
+/// never woke up to act on it.
+enum Signal {
+    /// `pactl subscribe` printed a line: something changed.
+    Event,
+    /// The event stream closed, so the child that was feeding it is gone.
+    StreamEnded,
+    /// The WM asked for a change.
+    Command(Command),
+}
+
 #[derive(Default)]
 struct Shared {
     state: SoundState,
@@ -171,7 +188,7 @@ struct Shared {
 
 pub struct SoundHost {
     shared: Arc<Mutex<Shared>>,
-    commands: Sender<Command>,
+    commands: Sender<Signal>,
     /// The loudest a command may ask for, as a percentage.
     ceiling: u8,
     /// The monitor thread, kept so it is not detached silently; it is never
@@ -201,13 +218,16 @@ impl SoundHost {
             },
             generation: AtomicU64::new(0),
         }));
-        let (commands, requests) = mpsc::channel();
+        let (commands, signals) = mpsc::channel();
+        // The event reader sends on the same channel the WM does, so the
+        // monitor thread needs a sender of its own to hand to it.
+        let waker = commands.clone();
 
         let thread_shared = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
             .name("maverick-sound".into())
             .spawn(move || {
-                if let Err(err) = run(thread_shared, requests, backend, ceiling) {
+                if let Err(err) = run(thread_shared, signals, waker, backend, ceiling) {
                     tracing::debug!(%err, "the audio monitor stopped");
                 }
             })
@@ -235,6 +255,14 @@ impl SoundHost {
         self.ceiling
     }
 
+    /// The backend's program name, for the panel's header.
+    pub fn backend_name(&self) -> &'static str {
+        self.shared
+            .lock()
+            .map(|shared| shared.state.backend.program())
+            .unwrap_or("none")
+    }
+
     /// The current state, copied out of the mutex.
     pub fn state(&self) -> SoundState {
         self.shared
@@ -255,7 +283,7 @@ impl SoundHost {
     pub fn send(&self, command: Command) {
         // A dead monitor leaves the bar's display stale but working; there is
         // nothing useful to report per click.
-        let _ = self.commands.send(command);
+        let _ = self.commands.send(Signal::Command(command));
     }
 }
 
@@ -294,19 +322,26 @@ fn which(program: &str) -> bool {
     })
 }
 
+/// Take one signal into the loop's accumulators.
+fn absorb(signal: Signal, event: &mut bool, stream_ended: &mut bool, drained: &mut Vec<Command>) {
+    match signal {
+        Signal::Event => *event = true,
+        Signal::StreamEnded => *stream_ended = true,
+        Signal::Command(command) => drained.push(command),
+    }
+}
+
 fn run(
     shared: Arc<Mutex<Shared>>,
-    requests: Receiver<Command>,
+    signals: Receiver<Signal>,
+    waker: Sender<Signal>,
     backend: Backend,
     ceiling: u8,
 ) -> anyhow::Result<()> {
     if backend == Backend::None {
-        // Nothing to monitor. Drain commands so the sender never errors, and
+        // Nothing to monitor. Drain the channel so the sender never errors, and
         // keep the thread alive so the host's handle stays meaningful.
-        for command in requests {
-            let _ = command;
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        for _ in signals {}
         return Ok(());
     }
 
@@ -314,45 +349,59 @@ fn run(
     publish(&shared, read_with_ceiling(backend, ceiling));
 
     let mut subscriber = if backend.streams() {
-        spawn_subscriber()
+        spawn_subscriber(waker.clone())
     } else {
         None
     };
 
     loop {
-        // A backend with an event stream blocks on it; the others sleep. Either
-        // way the WM thread is untouched.
-        let event = match subscriber.as_mut() {
-            Some(child) => {
-                let line = read_line(child);
-                match line {
-                    Some(_) => true,
-                    // The subscriber died (the sound server restarted). Drop it
-                    // and fall back to polling, then try again later.
-                    None => {
-                        subscriber = None;
-                        false
-                    }
-                }
-            }
-            None => {
-                std::thread::sleep(if backend.streams() { RETRY } else { POLL });
-                true
-            }
+        // Block until either the sound server says something or the WM asks for
+        // something. Only a backend without an event stream wakes on a timer.
+        let wait = match (subscriber.is_some(), backend.streams()) {
+            (true, _) => None,
+            (false, true) => Some(RETRY),
+            (false, false) => Some(POLL),
         };
+        let first = match wait {
+            None => match signals.recv() {
+                Ok(signal) => Some(signal),
+                Err(_) => return Ok(()),
+            },
+            Some(timeout) => match signals.recv_timeout(timeout) {
+                Ok(signal) => Some(signal),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            },
+        };
+
+        let mut event = false;
+        let mut stream_ended = false;
+        let mut drained = Vec::new();
+        if let Some(signal) = first {
+            absorb(signal, &mut event, &mut stream_ended, &mut drained);
+        }
+        while let Ok(signal) = signals.try_recv() {
+            absorb(signal, &mut event, &mut stream_ended, &mut drained);
+        }
+
+        // The child died (the sound server restarted). Drop it and fall back to
+        // polling, then try again later.
+        if stream_ended && let Some(mut child) = subscriber.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
 
         // Commands are applied before the re-read, so a click's effect is what
         // gets published rather than the value from before it.
-        let mut drained = Vec::new();
-        while let Ok(command) = requests.try_recv() {
-            drained.push(command);
-        }
         let had_commands = !drained.is_empty();
         for command in &drained {
             apply(backend, command, ceiling);
         }
 
-        if event || had_commands {
+        // A stream that ended forces a read too: the state decides whether the
+        // subscriber is re-armed, and re-arming against a stale "available"
+        // would spawn a child that dies at once, over and over.
+        if event || had_commands || stream_ended {
             publish(&shared, read_with_ceiling(backend, ceiling));
         }
 
@@ -364,7 +413,7 @@ fn run(
                 .map(|shared| shared.state.clone())
                 .unwrap_or_default();
             if state.available {
-                subscriber = spawn_subscriber();
+                subscriber = spawn_subscriber(waker.clone());
             }
         }
     }
@@ -382,30 +431,48 @@ fn publish(shared: &Arc<Mutex<Shared>>, state: SoundState) {
     shared.generation.fetch_add(1, Ordering::Relaxed);
 }
 
-/// One blocking line from the subscriber, or `None` when it has gone.
-fn read_line(child: &mut Child) -> Option<String> {
-    let stdout = child.stdout.as_mut()?;
-    let mut line = String::new();
-    let mut reader = BufReader::new(stdout);
-    match reader.read_line(&mut line) {
-        Ok(0) | Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            None
-        }
-        Ok(_) => Some(line),
-    }
-}
-
-fn spawn_subscriber() -> Option<Child> {
-    Process::new("pactl")
+/// Start `pactl subscribe` and a thread that forwards its lines as signals.
+///
+/// The reader runs on its own thread so the monitor can block on the channel
+/// rather than on the pipe: a silent event stream must not hold back a command.
+fn spawn_subscriber(signals: Sender<Signal>) -> Option<Child> {
+    let mut child = Process::new("pactl")
         .env("LC_ALL", "C")
         .arg("subscribe")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .stdin(Stdio::null())
         .spawn()
-        .ok()
+        .ok()?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let reader = std::thread::Builder::new()
+        .name("maverick-sound-events".into())
+        .spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if signals.send(Signal::Event).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            let _ = signals.send(Signal::StreamEnded);
+        });
+    if reader.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    Some(child)
 }
 
 /// Read the current state from the backend.
