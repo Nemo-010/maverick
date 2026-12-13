@@ -56,7 +56,11 @@ pub struct Keymap {
 
 /// Keep a few common surface sizes, so alternating between a bar frame and a
 /// menu row does not tear down and re-map a segment on every upload.
-const SHM_POOL: usize = 4;
+const SHM_POOL: usize = 16;
+/// Total shared-memory the pool may hold. A 4K wallpaper needs a segment of its
+/// own size, so the cap is what stops a second copy of it from being mapped
+/// just to skip one round trip.
+const SHM_POOL_BYTES: usize = 8 * 1024 * 1024;
 /// Below this, a plain PutImage is cheaper than a shared-memory round trip.
 const SHM_MIN_BYTES: usize = 4096;
 
@@ -541,42 +545,81 @@ impl X11 {
         let index = {
             let mut pool = self.shm.borrow_mut();
             // Prefer a segment of the right size that the server has already
-            // read. Only when every candidate is still in flight is a
-            // synchronisation needed, which turns the common case (two
-            // same-sized strips in one pulse frame, two equal damage
-            // rectangles) from a blocking round trip into a pool search.
+            // read. A second segment of a size that is in use is cheaper than a
+            // round trip, so the pool may grow while it stays inside its byte
+            // budget; only a size with every candidate still in flight has to
+            // be synchronised.
             let idle = pool.iter().position(|segment| {
                 segment.fits(width, height) && !self.shm_inflight.borrow().contains(&segment.id)
             });
             let index = match idle {
                 Some(index) => index,
-                None if pool.iter().any(|segment| segment.fits(width, height)) => {
-                    // Reusing a segment the server may still be reading would
-                    // let the new pixels overwrite the old image, which shows
-                    // up as duplicated or missing rows during scrolling.
-                    self.sync();
-                    self.shm_inflight.borrow_mut().clear();
-                    pool.iter()
-                        .position(|segment| segment.fits(width, height))
-                        .unwrap_or(0)
-                }
                 None => {
-                    let Some(segment) = ShmSegment::new(&self.conn, width, height) else {
-                        self.shm_failed.set(true);
-                        return Ok(false);
+                    let bytes = usize::from(width) * usize::from(height) * 4;
+                    let used: usize = pool.iter().map(|segment| segment.length).sum();
+                    let room = pool.len() < SHM_POOL && used + bytes <= SHM_POOL_BYTES;
+                    let fresh = if room {
+                        ShmSegment::new(&self.conn, width, height)
+                    } else {
+                        None
                     };
-                    if pool.len() >= SHM_POOL {
-                        let mut old = pool.remove(0);
-                        old.destroy(&self.conn);
+                    let fits = pool.iter().position(|segment| segment.fits(width, height));
+                    match (fresh, fits) {
+                        (Some(segment), _) => {
+                            pool.push(segment);
+                            pool.len() - 1
+                        }
+                        (None, Some(index)) => {
+                            // Reusing a segment the server may still be reading
+                            // would let the new pixels overwrite the old image,
+                            // which shows up as duplicated or missing rows
+                            // during scrolling.
+                            self.sync();
+                            self.shm_inflight.borrow_mut().clear();
+                            index
+                        }
+                        (None, None) => {
+                            // A size the pool has no room for. Drop the
+                            // smallest segment that nobody is reading: it is
+                            // the cheapest to map again, and a large one — a
+                            // wallpaper, say — survives.
+                            let mut victim = None;
+                            let mut smallest = usize::MAX;
+                            for (index, segment) in pool.iter().enumerate() {
+                                if self.shm_inflight.borrow().contains(&segment.id) {
+                                    continue;
+                                }
+                                if segment.length < smallest {
+                                    smallest = segment.length;
+                                    victim = Some(index);
+                                }
+                            }
+                            let victim = match victim {
+                                Some(index) => index,
+                                None => {
+                                    self.sync();
+                                    self.shm_inflight.borrow_mut().clear();
+                                    0
+                                }
+                            };
+                            let Some(segment) = ShmSegment::new(&self.conn, width, height) else {
+                                self.shm_failed.set(true);
+                                return Ok(false);
+                            };
+                            let victim = victim.min(pool.len().saturating_sub(1));
+                            let mut old = pool.remove(victim);
+                            old.destroy(&self.conn);
+                            pool.push(segment);
+                            pool.len() - 1
+                        }
                     }
-                    pool.push(segment);
-                    pool.len() - 1
                 }
             };
             let segment = pool.remove(index);
             pool.push(segment);
             pool.len() - 1
         };
+
         let segment_id = self.shm.borrow()[index].id;
         let checked = !self.shm_verified.get();
         let gc = self.gc_for(depth, drawable)?;
@@ -589,10 +632,7 @@ impl X11 {
                 .chunks_exact_mut(row_bytes)
                 .zip(pixels[..expected].chunks_exact(row_bytes))
             {
-                for (to, from) in to_row
-                    .chunks_exact_mut(4)
-                    .zip(from_row.chunks_exact(4))
-                {
+                for (to, from) in to_row.chunks_exact_mut(4).zip(from_row.chunks_exact(4)) {
                     // RGBA to the server's BGRA order. One four-byte store
                     // per pixel with no index arithmetic per component.
                     to[0] = from[2];
@@ -614,7 +654,10 @@ impl X11 {
                 origin.1,
                 depth,
                 xproto::ImageFormat::Z_PIXMAP.into(),
-                false,
+                // Ask for a completion event instead of synchronising: the
+                // server sends one when it has read the segment, so the next
+                // upload of the same size can reuse it without a round trip.
+                true,
                 segment.id,
                 0,
             );
@@ -654,6 +697,16 @@ impl X11 {
             .create_gc(gc, drawable, &xproto::CreateGCAux::new())?;
         self.gcs.borrow_mut().insert(depth, gc);
         Ok(gc)
+    }
+
+    /// Mark a shared-memory segment readable again, from the server's
+    /// `ShmCompletion` event.
+    ///
+    /// Without this the pool only learned that a segment was free by
+    /// synchronising, which put a round trip on every same-sized upload — and
+    /// an animation redraws the same strip sixty times a second.
+    pub fn release_shm_segment(&self, segment: shm::Seg) {
+        self.shm_inflight.borrow_mut().remove(&segment);
     }
 
     /// Cumulative image-upload counters, for `MAVERICK_FRAME_STATS` and the

@@ -1405,7 +1405,7 @@ impl Bar {
         }
     }
 
-    pub fn tick(&mut self, wm: &mut Wm) -> Result<()> {
+    pub fn tick(&mut self, wm: &mut Wm, frame_due: bool) -> Result<()> {
         let now = SystemTime::now();
         let mut dirty = false;
 
@@ -1457,7 +1457,9 @@ impl Bar {
         }
 
         if self.animation_active() {
-            dirty = true;
+            // A flash is an animation: it is redrawn once per display frame,
+            // not once per event-loop pass.
+            dirty |= frame_due;
         } else if self.click_flash.is_some() {
             self.click_flash = None;
             dirty = true;
@@ -1467,8 +1469,10 @@ impl Bar {
         if let Some(menu) = self.menu.as_mut() {
             if let Some((_, _, started)) = menu.flash {
                 if started.elapsed() < CLICK_FLASH_DURATION {
-                    menu.dirty = true;
-                    dirty = true;
+                    if frame_due {
+                        menu.dirty = true;
+                        dirty = true;
+                    }
                 } else {
                     menu.flash = None;
                     menu.dirty = true;
@@ -1505,8 +1509,10 @@ impl Bar {
         if let Some(calendar) = self.calendar.as_mut() {
             if let Some((_, _, started)) = calendar.flash {
                 if started.elapsed() < CLICK_FLASH_DURATION {
-                    calendar.dirty = true;
-                    dirty = true;
+                    if frame_due {
+                        calendar.dirty = true;
+                        dirty = true;
+                    }
                 } else {
                     calendar.flash = None;
                     calendar.dirty = true;
@@ -2214,16 +2220,21 @@ impl Bar {
         if !menu.dirty && menu.last_uploaded.is_some() {
             return Ok(());
         }
-        let previous = menu.last_uploaded.take();
-        let canvas = menu.draw(&mut wm.theme, &wm.text);
+        menu.draw(&mut wm.theme, &wm.text);
+        let Some(canvas) = menu.canvas.as_ref() else {
+            menu.dirty = false;
+            return Ok(());
+        };
         upload_raster_diff(
             &wm.x11,
             menu.window,
             wm.x11.frame_depth(),
-            previous.as_ref(),
-            &canvas,
+            menu.last_uploaded.as_ref(),
+            canvas,
         )?;
-        menu.last_uploaded = Some(canvas);
+        // The buffer just uploaded becomes the damage baseline, and the old
+        // baseline becomes the next draw target: no allocation per frame.
+        std::mem::swap(&mut menu.last_uploaded, &mut menu.canvas);
         menu.dirty = false;
         Ok(())
     }
@@ -2262,6 +2273,13 @@ impl Bar {
             height,
             &thumbnails.canvas.data,
         )?;
+        Ok(())
+    }
+
+    /// Repaint only the launcher, which is what a keystroke can change.
+    pub fn paint_launcher(&mut self, wm: &mut Wm) -> Result<()> {
+        self.paint_menu(wm)?;
+        wm.x11.flush();
         Ok(())
     }
 
@@ -4679,6 +4697,9 @@ struct Scrollbar {
 struct Menu {
     window: Window,
     entries: Vec<crate::desktop::DesktopEntry>,
+    /// Lowercased and folded comparison fields for `entries`, built once so a
+    /// keystroke does not allocate them for every application.
+    prepared: Vec<crate::search::Prepared>,
     /// Every entry matching the query, not just the visible page.
     filtered: Vec<usize>,
     /// First filtered index of each alphabet section. Empty while searching.
@@ -4703,10 +4724,36 @@ struct Menu {
     /// Pixels last sent to the server, used as the damage baseline and for a
     /// cheap Expose re-upload without re-rendering.
     last_uploaded: Option<Raster>,
+    /// The part of a launcher frame that cannot change between keystrokes: the
+    /// theme background and the surface outline. Rasterised once and copied
+    /// into every frame instead of being redrawn.
+    base: Option<Raster>,
+    base_key: Option<MenuBaseKey>,
+    /// The draw target, swapped with `last_uploaded` after each upload so a
+    /// keystroke reuses one buffer instead of allocating 400 KiB.
+    canvas: Option<Raster>,
     dirty: bool,
     /// Click pulse after a row is activated.
     flash: Option<(i32, i32, Instant)>,
     close_at: Option<Instant>,
+}
+
+/// Everything the static launcher chrome depends on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MenuBaseKey {
+    width: u16,
+    height: u16,
+    scale: u64,
+    radius: u16,
+    /// The theme can be reloaded while a launcher is open.
+    menu_background: crate::theme::Rgba,
+    menu_foreground: crate::theme::Rgba,
+    accent: crate::theme::Rgba,
+    outline_top: crate::theme::Rgba,
+    outline_bottom: crate::theme::Rgba,
+    /// The alphabet section header is chrome too: which one is shown depends on
+    /// the scroll position, not on the frame.
+    section: Option<usize>,
 }
 
 enum MenuKey {
@@ -4761,13 +4808,31 @@ impl Menu {
         x11.flush();
 
         // Built here: opening the menu is the request for this index.
+        let t_all = std::time::Instant::now();
         let entries = crate::desktop::all();
+        let t_all = t_all.elapsed();
+        let t_before_order = std::time::Instant::now();
         let (filtered, sections) = crate::alphabet::ordered_entries(&entries);
+        let t_order = t_before_order.elapsed();
+        let t_before_labels = std::time::Instant::now();
         let index_labels = crate::alphabet::index_labels(&sections);
+        let t_labels = t_before_labels.elapsed();
+        let t_before_prepare = std::time::Instant::now();
+        let prepared = crate::search::prepare(&entries);
+        let t_prepare = t_before_prepare.elapsed();
+        tracing::info!(
+            entries = entries.len(),
+            all_ms = t_all.as_secs_f64() * 1e3,
+            order_ms = t_order.as_secs_f64() * 1e3,
+            labels_ms = t_labels.as_secs_f64() * 1e3,
+            prepare_ms = t_prepare.as_secs_f64() * 1e3,
+            "OPEN"
+        );
 
         Ok(Self {
             window,
             entries,
+            prepared,
             filtered,
             sections,
             index_labels,
@@ -4781,6 +4846,9 @@ impl Menu {
             icons: crate::icons::IconCache::new(),
             geometry,
             last_uploaded: None,
+            base: None,
+            base_key: None,
+            canvas: None,
             dirty: true,
             flash: None,
             close_at: None,
@@ -4794,7 +4862,7 @@ impl Menu {
             self.filtered = filtered;
             self.sections = sections;
         } else {
-            self.filtered = crate::search::rank(&self.entries, &self.query);
+            self.filtered = crate::search::rank_prepared(&self.prepared, &self.query);
             self.sections.clear();
             self.index_labels.clear();
         }
@@ -5171,18 +5239,114 @@ impl Menu {
         self.filtered.get(row).copied()
     }
 
-    /// Render the menu into a buffer. The caller uploads it, because the menu
-    /// has no connection of its own.
-    fn draw(&mut self, theme: &mut Theme, text: &TextEngine) -> Raster {
+    /// Render the menu into its own canvas. The caller uploads it, because the
+    /// menu has no connection of its own.
+    ///
+    /// The frame is composed in two layers. Everything that depends only on the
+    /// theme and the geometry — the background artwork and the outline — is
+    /// rasterised once into `base`; each frame starts as a copy of it. What
+    /// depends on the query, the selection or the scroll position is painted
+    /// over that copy.
+    fn draw(&mut self, theme: &mut Theme, text: &TextEngine) {
         let (_, _, width, height) = self.geometry;
 
-        let mut canvas = match theme.image("menu", width, height) {
-            Some(background) => background,
-            None => Raster::new(width, height),
+        let current_section = if self.query.trim().is_empty() {
+            self.current_section()
+        } else {
+            None
         };
+        let base_key = MenuBaseKey {
+            width,
+            height,
+            scale: self.scale.to_bits(),
+            radius: self.radius,
+            menu_background: theme.menu_background,
+            menu_foreground: theme.menu_foreground,
+            accent: theme.accent,
+            outline_top: theme.outline_top(),
+            outline_bottom: theme.outline_bottom(),
+            section: current_section,
+        };
+        if self.base_key != Some(base_key) || self.base.is_none() {
+            let mut base = match theme.image_ref("menu", width, height) {
+                Some(background) => Raster {
+                    width: background.width,
+                    height: background.height,
+                    data: background.data.clone(),
+                },
+                None => Raster::new(width, height),
+            };
+            // The alphabet column is static chrome as well, and it is painted
+            // before the outline exactly like the rest of the surface fill.
+            // Keeping it here means the cached outline is not covered by it on
+            // the next frame.
+            let row_height = (25.0 * self.scale).round() as i32;
+            let content_width = self.content_width();
+            let alphabet_width = self.alphabet_width();
+            fill_rect(
+                &mut base,
+                content_width,
+                row_height,
+                alphabet_width.max(0),
+                (i32::from(height) - row_height).max(0),
+                theme.menu_background.with_alpha(0xf0),
+            );
+            fill_rect(
+                &mut base,
+                content_width,
+                row_height,
+                1,
+                (i32::from(height) - row_height).max(0),
+                theme.menu_foreground.with_alpha(0x20),
+            );
+            if let Some(section) = current_section.and_then(|index| self.sections.get(index)) {
+                let padding = (PADDING * self.scale) as i32;
+                fill_rect(
+                    &mut base,
+                    0,
+                    row_height,
+                    content_width.max(0),
+                    self.header_height().max(0),
+                    theme.menu_background.with_alpha(0xf0),
+                );
+                let px = 10.0 * self.scale as f32;
+                let small = px * 0.9;
+                let header = self.header_height();
+                let baseline = row_height as f32 + header as f32 / 2.0 + small * 0.36;
+                text.draw(
+                    &mut base,
+                    &section.label,
+                    padding as f32,
+                    baseline,
+                    small,
+                    theme.accent,
+                );
+            }
+            let list_top = self.list_top();
+            fill_rect(
+                &mut base,
+                0,
+                list_top - 1,
+                content_width.max(0),
+                1,
+                theme.menu_foreground.with_alpha(0x20),
+            );
+            self.stroke_outline(&mut base, theme);
+            self.base = Some(base);
+            self.base_key = Some(base_key);
+        }
+        let mut canvas = match self.canvas.take() {
+            Some(canvas) if canvas.width == width && canvas.height == height => canvas,
+            _ => Raster::new(width, height),
+        };
+        match self.base.as_ref() {
+            Some(base) if base.data.len() == canvas.data.len() => {
+                canvas.data.copy_from_slice(&base.data);
+            }
+            _ => canvas.data.fill(0),
+        }
 
         let row_height = (25.0 * self.scale).round() as i32;
-        let header_height = self.header_height();
         let list_top = self.list_top();
         let content_width = self.content_width();
         let alphabet_width = self.alphabet_width();
@@ -5253,41 +5417,6 @@ impl Menu {
             );
         }
 
-        let current_section = if self.query.trim().is_empty() {
-            self.current_section()
-        } else {
-            None
-        };
-
-        if let Some(section) = current_section.and_then(|index| self.sections.get(index)) {
-            fill_rect(
-                &mut canvas,
-                0,
-                row_height,
-                content_width.max(0),
-                header_height.max(0),
-                theme.menu_background.with_alpha(0xf0),
-            );
-            let small = px * 0.9;
-            let baseline = row_height as f32 + header_height as f32 / 2.0 + small * 0.36;
-            text.draw(
-                &mut canvas,
-                &section.label,
-                padding as f32,
-                baseline,
-                small,
-                theme.accent,
-            );
-        }
-        fill_rect(
-            &mut canvas,
-            0,
-            list_top - 1,
-            content_width.max(0),
-            1,
-            theme.menu_foreground.with_alpha(0x20),
-        );
-
         for (offset, index) in self
             .filtered
             .iter()
@@ -5317,9 +5446,12 @@ impl Menu {
                     .next()
                     .map(|ch| ch.to_string())
                     .unwrap_or_default();
-                let icon = self.icons.themed(&icon_name, icon_size).unwrap_or_else(|| {
-                    crate::icons::placeholder(icon_size, theme.accent, text, &initial)
-                });
+                let icon = match self.icons.themed(&icon_name, icon_size) {
+                    Some(icon) => icon,
+                    None => self
+                        .icons
+                        .placeholder(icon_size, theme.accent, text, &initial),
+                };
                 let icon_y = y + (row_height - i32::from(icon_size)) / 2;
                 blit(&mut canvas, &icon, padding, icon_y, 1.0);
             }
@@ -5353,23 +5485,6 @@ impl Menu {
             );
         }
 
-        fill_rect(
-            &mut canvas,
-            content_width,
-            row_height,
-            alphabet_width.max(0),
-            (i32::from(height) - row_height).max(0),
-            theme.menu_background.with_alpha(0xf0),
-        );
-        fill_rect(
-            &mut canvas,
-            content_width,
-            row_height,
-            1,
-            (i32::from(height) - row_height).max(0),
-            theme.menu_foreground.with_alpha(0x20),
-        );
-
         let current_label = current_section
             .and_then(|index| self.sections.get(index))
             .map(|section| section.label.as_str());
@@ -5398,9 +5513,22 @@ impl Menu {
             }
         }
 
+        // The outline is part of the cached base, but a click pulse reaches the
+        // surface edge and is painted over it, so the stroke is repeated when a
+        // pulse is on screen. That is the only case where the base layer and
+        // the dynamic layer overlap.
+        if self.flash.is_some() {
+            self.stroke_outline(&mut canvas, theme);
+        }
+        self.canvas = Some(canvas);
+    }
+
+    /// The surface outline, which depends only on the theme and the geometry.
+    fn stroke_outline(&self, canvas: &mut Raster, theme: &Theme) {
+        let (_, _, width, height) = self.geometry;
         let radius = f32::from(self.radius);
         crate::theme::paint_surface_outline_gradient(
-            &mut canvas,
+            canvas,
             0.0,
             0.0,
             f32::from(width),
@@ -5411,8 +5539,6 @@ impl Menu {
             theme.outline_bottom(),
             crate::theme::OmitEdge::Top,
         );
-
-        canvas
     }
 }
 
