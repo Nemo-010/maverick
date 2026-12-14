@@ -116,13 +116,15 @@ panel_geometry() {
         /Width:/{w=$2} /Height:/{h=$2} END{print x, y, w, h}'
 }
 
+# The right button opens a panel; the left one switches the device the module
+# reports on, which is why this walks the bar with button 3.
 click_bar() {
-    xdotool mousemove "$1" 12 click 1
+    xdotool mousemove "$1" 12 click 3
     sleep 0.4
 }
 
-# Find the sound module by clicking along the bar where it is drawn, and keep
-# the x that opened it so the panel can be reopened without the search.
+# Find the sound module by right-clicking along the bar where it is drawn, and
+# keep the x that opened it so the panel can be reopened without the search.
 HIT_X=""
 for x in $(seq 600 8 1272); do
     click_bar "$x"

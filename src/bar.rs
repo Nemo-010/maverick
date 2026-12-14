@@ -50,6 +50,16 @@ pub trait Module {
         None
     }
 
+    /// Whether a right click on this module opens its panel.
+    ///
+    /// A module that has one action per button says so here, and then gets the
+    /// right button as `ContextMenu` in [`ModuleCtx::tray_button`]. Every other
+    /// module keeps the old behaviour, where the right button is not its
+    /// business.
+    fn opens_panel(&self) -> bool {
+        false
+    }
+
     /// Images this module needs drawn, keyed by name, rasterised at `size`.
     ///
     /// A module cannot rasterise by itself: the theme needs `&mut`, and the
@@ -76,6 +86,13 @@ pub enum ClickAction {
     FocusWorkspace(usize),
     /// Run a shell command (a status icon that controls hardware).
     Run(String),
+    /// Run a shell command that changes a device's state, then re-read the
+    /// monitors: a toggle is asynchronous, and the bar must not sit on the old
+    /// state until its next poll.
+    RunDevice(String),
+    /// Mute or unmute the default output, through the sound monitor so the bar
+    /// and the sound server cannot disagree.
+    ToggleMute,
     /// Open the focused application's menu at one of its top-level entries.
     /// `offset` is that button's left edge inside the module, in device pixels,
     /// so the popup can be hung under the button that was clicked.
@@ -92,6 +109,37 @@ pub enum ClickAction {
     /// Open (or close) a control panel that hangs under the module, identified
     /// by its kind so the same panel can be found again.
     TogglePanel(&'static str),
+}
+
+/// Whether a click with this button belongs to the module at all.
+///
+/// The tray owns all three buttons (activate, secondary, context menu), and the
+/// dock uses the right one for a window's own menu. Any other module is a
+/// switch: the primary button acts on it. It also gets the right button when it
+/// has a panel behind it, which is the "left switches it, right opens it" split.
+/// The middle button is nobody's.
+fn module_accepts(button: crate::tray::TrayClick, name: &str, opens_panel: bool) -> bool {
+    // The tray takes every button (activate, secondary, context menu, wheel) and
+    // the dock takes the lot as well; their own code decides what each means.
+    if matches!(name, "tray" | "dock") {
+        return true;
+    }
+    match button {
+        crate::tray::TrayClick::Activate => true,
+        crate::tray::TrayClick::ContextMenu => opens_panel,
+        crate::tray::TrayClick::SecondaryActivate | crate::tray::TrayClick::Scroll { .. } => false,
+    }
+}
+
+/// Whether this click is the one that opens a panel rather than switching the
+/// device itself.
+///
+/// The bar routes the right button to a module only when it has a panel behind
+/// it (see [`Module::opens_panel`]), so a module's click can tell the two apart
+/// with this and give the button the meaning a status icon is expected to have:
+/// left switches the thing, right opens what it is.
+fn opens_panel_click(ctx: &ModuleCtx<'_>) -> bool {
+    ctx.tray_button == crate::tray::TrayClick::ContextMenu
 }
 
 pub struct ModuleCtx<'a> {
@@ -192,6 +240,9 @@ pub struct Bar {
     launcher_pending: Option<String>,
     /// Whether launcher rows show application icons.
     launcher_icons: bool,
+    /// Whether the sound panel shows an icon for each application. Off by
+    /// default in neither case: both follow `icons` in their module options.
+    sound_icons: bool,
     popup_pending: Option<(usize, String)>,
     /// What opened the cascade, so a second click on the same app-menu button
     /// closes it, and a launcher context click knows which desktop entry it is
@@ -317,6 +368,7 @@ impl Bar {
         let count = modules.len();
         let bar_clock_format = clock_format(wm.config.bar.module_options.get("clock"));
         let launcher_icons = launcher_icons_enabled(wm.config.bar.module_options.get("launcher"));
+        let sound_icons = module_icons_enabled(wm.config.bar.module_options.get("sound"));
 
         let mut bar = Self {
             window,
@@ -352,6 +404,7 @@ impl Bar {
             tray_menu_id: None,
             launcher_pending: None,
             launcher_icons,
+            sound_icons,
             popup_pending: None,
             popup_source: None,
             dock_context: None,
@@ -1018,22 +1071,33 @@ impl Bar {
                     host.send(crate::sound::Command::SetDefaultSink { name });
                 }
             }
-            PanelAction::Command(command) => match command.as_str() {
-                // Bluetooth and Wi-Fi switching is a hardware toggle; the panel
-                // asks the same tool the module's click does.
-                "bluetooth-toggle" => {
-                    crate::spawn::command("rfkill toggle bluetooth");
+            PanelAction::Command(command) => {
+                // The two panel switches go through the same helpers the bar's
+                // left click uses, so a radio that the panel switched off looks
+                // switched off on the bar as well.
+                let state = wm.network.as_ref().map(|host| host.state());
+                let line = match command.as_str() {
+                    "bluetooth-toggle" => {
+                        let on = state.as_ref().is_some_and(|state| state.bluetooth_on);
+                        Some(crate::network::bluetooth_toggle(on))
+                    }
+                    "wifi" => state.as_ref().and_then(crate::network::wifi_toggle),
+                    other => {
+                        tracing::debug!(command = other, "panel command");
+                        None
+                    }
+                };
+                if let Some(line) = line {
+                    crate::spawn::command(&line);
                     if let Some(host) = wm.network.as_ref() {
-                        host.refresh();
+                        host.refresh_soon();
                     }
                 }
-                other => tracing::debug!(command = other, "panel command"),
-            },
+            }
             PanelAction::ToggleDevice { address } => {
                 tracing::debug!(address = %address, "bluetooth device toggle requested");
             }
         }
-        let _ = wm;
     }
 
     /// Rebuild a panel's rows from the current state and repaint it.
@@ -1105,7 +1169,15 @@ impl Bar {
                 vec![crate::panel::PanelRow::row("No audio", "")],
             );
         };
-        sound_panel_rows_from(&host.state())
+        // One read of the desktop index for the whole panel, and none at all
+        // when the icons are switched off: resolving an icon per stream against
+        // a fresh copy would rescan every `.desktop` file once per row.
+        let entries = if self.sound_icons {
+            crate::desktop::all()
+        } else {
+            Vec::new()
+        };
+        sound_panel_rows_from(&host.state(), &entries)
     }
 
     /// The rows a panel kind shows, or `None` when the kind is unknown.
@@ -1153,6 +1225,12 @@ impl Bar {
         self.popup.is_some()
     }
 
+    /// True when a control panel is open. A panel hangs under its module the way
+    /// a menu does, so a click anywhere else has to dismiss it.
+    pub fn panel_open(&self) -> bool {
+        self.panel.is_some()
+    }
+
     pub fn handles_popup_pointer(&self, window: Window) -> bool {
         self.popup
             .as_ref()
@@ -1179,12 +1257,13 @@ impl Bar {
         self.thumbnails.is_some()
     }
 
-    /// Close the cascade and the month view, if either is open. A click
+    /// Close the cascade, the month view and the panel, if any is open. A click
     /// outside the bar does this.
     pub fn close_popup(&mut self, x11: &X11) {
         self.close_appmenu(x11);
         self.close_calendar(x11);
         self.close_thumbnails(x11);
+        self.close_panel(x11);
     }
 
     /// Re-read which application is focused and what it publishes.
@@ -2071,12 +2150,11 @@ impl Bar {
             return Ok(());
         };
 
-        // The tray owns left/middle/right (activate, secondary, context menu).
-        // Every other module treats only the primary button as a click; right
-        // click is reserved for a real context menu later.
-        if button != crate::tray::TrayClick::Activate
-            && !matches!(self.modules[index].name(), "tray" | "dock")
-        {
+        if !module_accepts(
+            button,
+            self.modules[index].name(),
+            self.modules[index].opens_panel(),
+        ) {
             self.close_appmenu(&wm.x11);
             self.close_calendar(&wm.x11);
             return Ok(());
@@ -2168,6 +2246,17 @@ impl Bar {
             }
             Some(ClickAction::Run(command)) => {
                 crate::spawn::command(&command);
+            }
+            Some(ClickAction::RunDevice(command)) => {
+                crate::spawn::command(&command);
+                if let Some(host) = wm.network.as_ref() {
+                    host.refresh_soon();
+                }
+            }
+            Some(ClickAction::ToggleMute) => {
+                if let Some(host) = wm.sound.as_ref() {
+                    host.send(crate::sound::Command::ToggleMute);
+                }
             }
             Some(ClickAction::ToggleCalendar) => {
                 let left = self.positions.get(index).copied().unwrap_or(0);
@@ -3476,7 +3565,14 @@ impl Module for StatusModule {
                 continue;
             }
             if let Some(image) = ctx.glyphs.get(name) {
-                let opacity = if name == "status-bluetooth" && !ctx.bar.network.bluetooth_on {
+                // A radio that is switched off is drawn dim, which is how the
+                // indicator shows that a click would switch it on.
+                let switched_off = match name {
+                    "status-bluetooth" => !ctx.bar.network.bluetooth_on,
+                    "status-wifi" => !ctx.bar.network.wifi_on,
+                    _ => false,
+                };
+                let opacity = if switched_off {
                     m.bar.dim_opacity as f32
                 } else {
                     1.0
@@ -3498,6 +3594,10 @@ impl Module for StatusModule {
         false
     }
 
+    fn opens_panel(&self) -> bool {
+        true
+    }
+
     fn click(&mut self, offset: i32, _width: u16, ctx: &ModuleCtx<'_>) -> Option<ClickAction> {
         let m = ctx.theme.metrics;
 
@@ -3512,15 +3612,19 @@ impl Module for StatusModule {
             present.push("bluetooth");
         }
 
+        let network = &ctx.bar.network;
         match present.get(index) {
-            // Bluetooth has no device list yet, so the indicator keeps its old
-            // behaviour: the radio on or off, with no panel. Opening the network
-            // panel from here showed the wired interfaces, which is not what a
-            // Bluetooth icon means.
-            Some(&"bluetooth") => Some(ClickAction::Run("rfkill toggle bluetooth".to_string())),
-            // The wireless indicator opens the wireless panel: the link state
-            // and the address, with no wired rows mixed in.
-            Some(&"wifi") => Some(ClickAction::TogglePanel("wifi")),
+            // Right click opens the panel for whichever indicator was hit.
+            Some(&kind) if opens_panel_click(ctx) => Some(ClickAction::TogglePanel(match kind {
+                "bluetooth" => "network",
+                _ => "wifi",
+            })),
+            // Left click switches the radio, which is what a status icon is
+            // for. Bluetooth has no device list yet, so that is all it does.
+            Some(&"bluetooth") => Some(ClickAction::RunDevice(crate::network::bluetooth_toggle(
+                network.bluetooth_on,
+            ))),
+            Some(&"wifi") => crate::network::wifi_toggle(network).map(ClickAction::RunDevice),
             _ => None,
         }
     }
@@ -3651,6 +3755,10 @@ impl Module for TrayModule {
         self.count = self.host.snapshot().len();
         self.xembed_generation = xembed_generation;
         self.xembed_count = self.xembed.count();
+        true
+    }
+
+    fn opens_panel(&self) -> bool {
         true
     }
 
@@ -3799,14 +3907,22 @@ impl Module for EthernetModule {
         false
     }
 
-    /// The wired indicator opens the wired panel: that is where the link state,
-    /// the interface name and the address are, and it keeps the wireless rows
-    /// out of a click on the cable.
+    /// Left click brings the cable up or down; right click opens the wired
+    /// panel, which is where the link state, the interface name and the address
+    /// are.
+    fn opens_panel(&self) -> bool {
+        true
+    }
+
     fn click(&mut self, _offset: i32, _width: u16, ctx: &ModuleCtx<'_>) -> Option<ClickAction> {
-        ctx.bar
-            .network
-            .ethernet
-            .then_some(ClickAction::TogglePanel("ethernet"))
+        let network = &ctx.bar.network;
+        if !network.ethernet {
+            return None;
+        }
+        if opens_panel_click(ctx) {
+            return Some(ClickAction::TogglePanel("ethernet"));
+        }
+        crate::network::ethernet_toggle(network).map(ClickAction::RunDevice)
     }
 }
 
@@ -3927,14 +4043,21 @@ impl Module for SoundModule {
         false
     }
 
+    /// Left click mutes or unmutes the default output, the way a volume key
+    /// does; right click opens the panel with the sliders and the per-output
+    /// and per-application controls.
+    fn opens_panel(&self) -> bool {
+        true
+    }
+
     fn click(&mut self, _offset: i32, _width: u16, ctx: &ModuleCtx<'_>) -> Option<ClickAction> {
-        // Left click opens the panel, which has the slider and the per-output
-        // and per-application controls; there is nothing useful a single click
-        // could do that the panel does not do better.
-        ctx.bar
-            .sound
-            .available
-            .then_some(ClickAction::TogglePanel("sound"))
+        if !ctx.bar.sound.available {
+            return None;
+        }
+        if opens_panel_click(ctx) {
+            return Some(ClickAction::TogglePanel("sound"));
+        }
+        Some(ClickAction::ToggleMute)
     }
 }
 
@@ -4234,6 +4357,13 @@ impl Module for ClockModule {
 /// Whether the launcher shows application icons, from
 /// `[bar.module_options.launcher] icons`.
 fn launcher_icons_enabled(options: Option<&toml::Value>) -> bool {
+    module_icons_enabled(options)
+}
+
+/// Whether a module that can show icons shows them, from `icons` in its
+/// `[bar.module_options.<module>]` table. On unless it says otherwise, which is
+/// how the launcher has always behaved.
+fn module_icons_enabled(options: Option<&toml::Value>) -> bool {
     options
         .and_then(|value| value.get("icons"))
         .and_then(|value| value.as_bool())
@@ -6120,6 +6250,43 @@ fn network_panel_rows(
     (network_panel_title(kind).into(), rows)
 }
 
+/// The icon to draw for one application stream.
+///
+/// The order is the launcher's: what the application itself published first,
+/// then the desktop entry it belongs to — matched by the name the stream
+/// reports, then by its executable — and nothing at all when neither matches, in
+/// which case the panel draws the initial-letter tile.
+fn stream_icon(
+    stream: &crate::sound::Stream,
+    entries: &[crate::desktop::DesktopEntry],
+) -> Option<String> {
+    if let Some(icon) = stream.icon.as_deref().filter(|icon| !icon.is_empty()) {
+        return Some(icon.to_string());
+    }
+    if let Some(entry) = crate::desktop::resolve_in(entries, &stream.app).or_else(|| {
+        stream
+            .binary
+            .as_deref()
+            .filter(|binary| !binary.is_empty())
+            .and_then(|binary| crate::desktop::resolve_in(entries, binary))
+    }) {
+        return (!entry.icon.is_empty()).then(|| entry.icon.clone());
+    }
+
+    // A stream often reports the long name of an application whose desktop id
+    // is the short one ("ViberPC" against "viber"), which no exact or
+    // contained match catches. A prefix is the last resort before the tile.
+    let app = stream.app.to_lowercase();
+    entries
+        .iter()
+        .filter(|entry| !entry.icon.is_empty())
+        .find(|entry| {
+            let id = entry.id.to_lowercase();
+            id.len() >= 3 && app.starts_with(&id)
+        })
+        .map(|entry| entry.icon.clone())
+}
+
 /// The rows the sound panel shows for one state.
 ///
 /// Built outside the bar so the shape of the list can be tested without a
@@ -6129,6 +6296,7 @@ fn network_panel_rows(
 /// with nothing under it cannot be dragged.
 fn sound_panel_rows_from(
     state: &crate::sound::SoundState,
+    entries: &[crate::desktop::DesktopEntry],
 ) -> (String, Vec<crate::panel::PanelRow>) {
     use crate::panel::{PanelAction, PanelRow, PanelTarget};
 
@@ -6198,7 +6366,11 @@ fn sound_panel_rows_from(
             } else {
                 format!("{}%", stream.volume)
             };
-            rows.push(row.with_off(stream.muted));
+            row = row.with_off(stream.muted);
+            if let Some(icon) = stream_icon(stream, entries) {
+                row = row.with_icon(icon);
+            }
+            rows.push(row);
         }
     }
 
@@ -6399,6 +6571,176 @@ mod tests {
         assert_eq!(widths, vec![20, 65, 30, 65, 20]);
     }
     #[test]
+    fn the_left_button_switches_and_the_right_one_opens_the_panel() {
+        use crate::tray::TrayClick;
+
+        // A switch module takes both buttons...
+        assert!(module_accepts(TrayClick::Activate, "sound", true));
+        assert!(module_accepts(TrayClick::ContextMenu, "sound", true));
+        // ...and keeps ignoring the middle one.
+        assert!(!module_accepts(TrayClick::SecondaryActivate, "sound", true));
+
+        // A module with nothing behind it still ignores the right button, which
+        // is what every module did before this.
+        assert!(module_accepts(TrayClick::Activate, "workspaces", false));
+        assert!(!module_accepts(TrayClick::ContextMenu, "workspaces", false));
+
+        // The tray and the dock keep all of their buttons.
+        assert!(module_accepts(TrayClick::ContextMenu, "tray", false));
+        assert!(module_accepts(TrayClick::ContextMenu, "dock", false));
+        assert!(module_accepts(TrayClick::SecondaryActivate, "tray", false));
+    }
+
+    #[test]
+    fn exactly_the_device_indicators_offer_a_panel() {
+        // The modules whose left click switches a device, and whose right click
+        // therefore opens the panel that describes it.
+        assert!(StatusModule.opens_panel(), "wifi and bluetooth");
+        assert!(EthernetModule.opens_panel());
+        assert!(SoundModule.opens_panel());
+
+        // Everything else keeps the old single-action behaviour.
+        assert!(!StartModule.opens_panel());
+        assert!(!LauncherModule.opens_panel());
+        assert!(!WorkspacesModule.opens_panel());
+        assert!(!SpacerModule.opens_panel());
+        assert!(!LayoutModule.opens_panel());
+        assert!(!ClockModule::new(None).opens_panel());
+        assert!(!CaffeineModule.opens_panel());
+        assert!(!AppMenuModule.opens_panel());
+    }
+
+    #[test]
+    fn a_stream_icon_comes_from_the_application_then_from_its_entry() {
+        let entry = crate::desktop::DesktopEntry {
+            id: "trivalent".into(),
+            name: "Trivalent".into(),
+            exec: "trivalent".into(),
+            executable: "trivalent".into(),
+            icon: "org.example.Trivalent".into(),
+            wm_class: None,
+            actions: Vec::new(),
+        };
+        let entries = vec![entry];
+
+        // What the application published wins.
+        let mut stream = stream_fixture("Trivalent", None);
+        stream.icon = Some("trivalent-nightly".into());
+        assert_eq!(
+            stream_icon(&stream, &entries).as_deref(),
+            Some("trivalent-nightly")
+        );
+
+        // Otherwise the desktop entry, matched by the name the stream reports.
+        let stream = stream_fixture("Trivalent", None);
+        assert_eq!(
+            stream_icon(&stream, &entries).as_deref(),
+            Some("org.example.Trivalent")
+        );
+
+        // Or by the executable, which is how a stream whose name is a process
+        // name still gets its icon.
+        let stream = stream_fixture("something-else", Some("trivalent"));
+        assert_eq!(
+            stream_icon(&stream, &entries).as_deref(),
+            Some("org.example.Trivalent")
+        );
+
+        // A long application name against a short desktop id is the case no
+        // exact match catches: the stream says "ViberPC", the entry is "viber".
+        let stream = stream_fixture("ViberPC", None);
+        assert_eq!(
+            stream_icon(&stream, &entries),
+            None,
+            "a prefix only matches on the id, not on the name"
+        );
+        let viber = crate::desktop::DesktopEntry {
+            id: "viber".into(),
+            name: "Viber".into(),
+            exec: "viber".into(),
+            executable: "viber".into(),
+            icon: "viber".into(),
+            wm_class: None,
+            actions: Vec::new(),
+        };
+        assert_eq!(
+            stream_icon(&stream, &[viber]).as_deref(),
+            Some("viber"),
+            "a desktop id that the stream's name starts with"
+        );
+
+        // Nothing matches, and the panel falls back to the initial tile.
+        let stream = stream_fixture("unknown", None);
+        assert_eq!(stream_icon(&stream, &entries), None);
+        assert_eq!(stream_icon(&stream, &[]), None);
+    }
+
+    fn stream_fixture(app: &str, binary: Option<&str>) -> crate::sound::Stream {
+        crate::sound::Stream {
+            index: 7,
+            app: app.into(),
+            icon: None,
+            binary: binary.map(str::to_string),
+            volume: 50,
+            muted: false,
+            sink: Some(0),
+        }
+    }
+
+    #[test]
+    fn the_sound_panel_shows_application_icons() {
+        let mut state = master_only_state();
+        state.backend = crate::sound::Backend::Pulse;
+        state.streams = vec![stream_fixture("ViberPC", Some("viber"))];
+
+        // The application's own icon name is used as-is.
+        let mut published = stream_fixture("ViberPC", Some("viber"));
+        published.icon = Some("viber-desktop".into());
+        state.streams = vec![published];
+        let (_, rows) = sound_panel_rows_from(&state, &[]);
+        let app_row = rows.last().expect("an application row");
+        assert_eq!(app_row.icon.as_deref(), Some("viber-desktop"));
+
+        // Without a published icon, the desktop entry's `Icon=` is used, which
+        // is how the launcher does it.
+        let entry = crate::desktop::DesktopEntry {
+            id: "viber".into(),
+            name: "ViberPC".into(),
+            exec: "viber".into(),
+            executable: "viber".into(),
+            icon: "viber-icon".into(),
+            wm_class: None,
+            actions: Vec::new(),
+        };
+        state.streams = vec![stream_fixture("ViberPC", Some("viber"))];
+        let (_, rows) = sound_panel_rows_from(&state, &[entry]);
+        assert_eq!(
+            rows.last().and_then(|row| row.icon.as_deref()),
+            Some("viber-icon")
+        );
+
+        // And with no index at all — `icons = false` — the row has none, so the
+        // panel draws no icon column.
+        let (_, rows) = sound_panel_rows_from(&state, &[]);
+        assert_eq!(rows.last().and_then(|row| row.icon.as_deref()), None);
+    }
+
+    #[test]
+    fn the_sound_module_shows_icons_unless_it_is_told_not_to() {
+        assert!(module_icons_enabled(None));
+        let on: toml::Value = toml::from_str("icons = true").unwrap();
+        assert!(module_icons_enabled(Some(&on)));
+        let off: toml::Value = toml::from_str("icons = false").unwrap();
+        assert!(!module_icons_enabled(Some(&off)));
+
+        // The launcher's own key is the same option, so the two cannot drift.
+        assert_eq!(
+            launcher_icons_enabled(Some(&off)),
+            module_icons_enabled(Some(&off))
+        );
+    }
+
+    #[test]
     fn launcher_icons_default_to_on_and_can_be_disabled() {
         assert!(launcher_icons_enabled(None));
 
@@ -6434,6 +6776,7 @@ mod tests {
                 },
             ],
             wifi: true,
+            wifi_on: true,
             wifi_connected: true,
             ssid: Some("home".into()),
             signal: Some(70),
@@ -6496,7 +6839,7 @@ mod tests {
         // panel used to draw an "Outputs" heading over an empty box and the
         // volume could not be changed at all. The master volume is the one
         // control that always exists.
-        let (title, rows) = sound_panel_rows_from(&master_only_state());
+        let (title, rows) = sound_panel_rows_from(&master_only_state(), &[]);
         assert_eq!(title, "Sound");
         assert_eq!(rows.len(), 2, "one heading and one slider: {rows:?}");
         assert!(rows[0].heading);
@@ -6523,7 +6866,7 @@ mod tests {
             muted: false,
             default: true,
         }];
-        let (_, rows) = sound_panel_rows_from(&state);
+        let (_, rows) = sound_panel_rows_from(&state, &[]);
         assert_eq!(rows.len(), 2, "a heading and the real sink: {rows:?}");
         assert_eq!(rows[1].label, "Speakers (default)");
         assert_eq!(rows[1].slider, Some(55));

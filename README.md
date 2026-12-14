@@ -306,8 +306,9 @@ file in Xephyr. Without a wallpaper source both keep the theme/menu background.
 | dock | per output, dynamic length, hidden when empty; folds into a bar on the same edge or has its own `left`/`right`/`bottom` window; app actions, pin/close menus, explicit multi-window thumbnail picker, and window-count indicators |
 | decorations | SVG titlebar, rounded corners, far-left always-on-top pin, configurable height and buttons |
 | per-output scale | RandR `DPI` (96 = 1x), falling back to XSettings, X resources, `GDK_SCALE`, the screen DPI, then 1x |
-| status icons | Wi-Fi, Bluetooth and Ethernet; clicking Bluetooth toggles the rfkill switch |
-| sound | default sink volume and mute, click to toggle mute |
+| status icons | Wi-Fi and Bluetooth; left click switches the radio off or on, right click opens the panel describing it |
+| ethernet | left click brings the cable up or down, right click opens the wired panel |
+| sound | default sink volume and mute; left click mutes or unmutes, right click opens the panel with a slider per output and per application, plus each application's icon |
 | caffeine | keeps the X screen saver and DPMS awake until toggled off |
 | system tray | optional StatusNotifierItem and XEmbed; the SNI host joins an existing shell watcher in nested sessions, reads private icon theme paths, and draws DBusMenu context menus |
 | global menu bar | the focused application's own menus, over `org.gtk.Menus`, optional |

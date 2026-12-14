@@ -128,7 +128,7 @@ cargo build --release
 
 The panels read a sound server this machine may not have, so the script puts a
 fake `pactl` on `PATH` that records what it was asked to set. It then opens the
-sound panel by clicking the bar, walks the rows to find the first one that
+sound panel by right-clicking the bar, walks the rows to find the first one that
 answers with a volume command, and drags it to the right end. It asserts:
 
 - A click on a slider reaches the backend as `set-sink-volume` on the default
@@ -148,6 +148,28 @@ It also covers the backend probe. The module prefers `pactl` and only falls back
 to `wpctl`, so a probe that rejected the fake would leave the panel with no rows
 and the walk below would fail — which is what a `pactl` installed without
 `pipewire-pulse` behind it looks like.
+
+## 3b. Bar click test
+
+```sh
+cargo build --release
+./tests/bar-click.sh ./target/release/maverick
+```
+
+Two buttons, two meanings: left switches the device, right opens the panel. The
+script puts fake `pactl`, `nmcli`, `rfkill` and `ip` on `PATH` that record what
+they were asked to do, finds each module by right-clicking along the bar (only a
+module with a panel answers that), and asserts:
+
+- Right click on the sound icon opens its panel, and a click elsewhere closes it.
+- Left click on the sound icon mutes the default sink, and a second click
+  unmutes it, so the icon is a switch and not a one-way command.
+- Left click on the wired icon asks a device tool to bring the link down;
+  right click opens the wired panel.
+
+It skips the wired half on a machine with no wired interface. Run it after
+touching the bar's hit testing, the button routing, `ClickAction`, or the module
+clicks.
 
 ## 4. Manual visual and interaction pass
 

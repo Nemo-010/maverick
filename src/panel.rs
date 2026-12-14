@@ -71,6 +71,10 @@ pub struct PanelRow {
     /// filling the rest of the width. This is what separates "Outputs" from
     /// "Applications" so the two lists cannot be read as one.
     pub heading: bool,
+    /// An icon name to draw before the label, e.g. the application's own icon.
+    /// Resolved by the panel exactly as the launcher resolves one: the name the
+    /// application publishes, then the desktop entry's, then an initial tile.
+    pub icon: Option<String>,
 }
 
 impl PanelRow {
@@ -85,6 +89,7 @@ impl PanelRow {
             action: None,
             separator: false,
             heading: false,
+            icon: None,
         }
     }
 
@@ -99,6 +104,7 @@ impl PanelRow {
             action: Some(action),
             separator: false,
             heading: false,
+            icon: None,
         }
     }
 
@@ -113,6 +119,7 @@ impl PanelRow {
             action: None,
             separator: true,
             heading: false,
+            icon: None,
         }
     }
 
@@ -130,6 +137,7 @@ impl PanelRow {
             action: None,
             separator: false,
             heading: true,
+            icon: None,
         }
     }
 
@@ -145,6 +153,12 @@ impl PanelRow {
 
     pub fn with_action(mut self, action: PanelAction) -> Self {
         self.action = Some(action);
+        self
+    }
+
+    /// Draw an icon before the label.
+    pub fn with_icon(mut self, icon: impl Into<String>) -> Self {
+        self.icon = Some(icon.into());
         self
     }
 }
@@ -197,6 +211,15 @@ pub struct Panel {
     pub kind: &'static str,
     /// The loudest a slider may ask for, as a percentage.
     max_volume: u8,
+    /// Application icons, looked up the way the launcher looks them up: by the
+    /// icon name the application publishes, then the desktop entry for it, then
+    /// the initial-letter tile. Kept between paints so a repaint does not
+    /// rescan the icon theme.
+    icons: crate::icons::IconCache,
+    /// What each row's label actually said on the last draw, ellipsis included.
+    /// Kept so a test (and the visual dump) can tell a label that fits from one
+    /// that was shortened, which is not visible from the row itself.
+    labels: Vec<String>,
 }
 
 impl Panel {
@@ -275,6 +298,8 @@ impl Panel {
             dirty: true,
             kind,
             max_volume: ceiling.clamp(1, 150),
+            icons: crate::icons::IconCache::new(),
+            labels: Vec::new(),
         })
     }
 
@@ -536,22 +561,40 @@ impl Panel {
         let roundness = theme.roundness();
 
         // One label column for the whole panel, so the sliders line up and a
-        // long name is ellipsised instead of running over them. It is the
-        // widest label that fits, capped at a share of the row: an unbounded
-        // column is what let "Starship/Matisse HD Audio Controller Analog
-        // Stereo" overlap the slider and the value.
+        // slider label is ellipsised instead of running over the track. It is
+        // the widest of those labels, capped by `label_share` and by the room
+        // the shortest usable track and the value column need.
+        //
+        // Only slider rows take part: a row with no track has nothing to align
+        // with and nothing to collide with, so clipping it to this column was
+        // what turned an interface name into "enp37…".
         let content = (i32::from(width) - 2 * padding).max(1);
-        let label_max = (content as f64 * metrics.label_share) as i32;
+        let gap = (metrics.label_gap * self.scale) as i32;
+        // The icon box is measured once. A row only pays for it when it draws
+        // an icon, so a list without icons is not indented for nothing.
+        let icon = if self.rows.iter().any(|row| row.icon.is_some()) {
+            (metrics.icon_size * self.scale).round().max(1.0) as i32
+        } else {
+            0
+        };
+        let icon_gap = if icon > 0 {
+            (metrics.icon_gap * self.scale).round() as i32
+        } else {
+            0
+        };
+        let icon_inset = icon + icon_gap;
+        let min_track = (metrics.min_track * self.scale) as i32;
+        let share_cap = (content as f64 * metrics.label_share) as i32;
+        let room_cap = (content - icon_inset - gap - min_track - value_width).max(1);
         let label_column = self
             .rows
             .iter()
-            .filter(|row| !row.separator && !row.heading)
-            .map(|row| text.measure(&row.label, label_px).0.round() as i32)
+            .filter(|row| !row.separator && !row.heading && row.slider.is_some())
+            .map(|row| icon_inset + text.measure(&row.label, label_px).0.ceil() as i32)
             .max()
-            .unwrap_or(0)
-            .min(label_max)
+            .unwrap_or(1)
+            .min(share_cap.min(room_cap))
             .max(1);
-        let gap = (metrics.label_gap * self.scale) as i32;
         let track_start = padding + label_column + gap;
         let track_end = i32::from(width) - padding - value_width;
         // The knob is a circle centred on the fill position, so the track is
@@ -594,6 +637,7 @@ impl Panel {
         );
 
         self.slots.clear();
+        self.labels.clear();
         let mut top = header + (metrics.vertical_padding * self.scale) as i32;
         for (index, row) in self.rows.iter().enumerate() {
             let row_h = if row.separator {
@@ -645,6 +689,7 @@ impl Panel {
                     height: row_h,
                     track: None,
                 });
+                self.labels.push(row.label.clone());
                 top += row_h;
                 continue;
             }
@@ -655,6 +700,7 @@ impl Panel {
                     height: row_h,
                     track: None,
                 });
+                self.labels.push(String::new());
                 top += row_h;
                 continue;
             }
@@ -705,11 +751,65 @@ impl Panel {
             } else {
                 theme.menu_foreground
             };
-            let label = ellipsize(text, &row.label, label_px, label_column as f32);
+            // A slider row shares the column above; a plain row may use
+            // everything the value column does not need, because it has no track
+            // to run into. This is what was clipping an interface name to a few
+            // characters.
+            let value_px_width = if row.value.is_empty() {
+                0
+            } else {
+                text.measure(&row.value, value_px).0.round() as i32
+            };
+            // A row without an icon does not pay for the column: only rows
+            // that draw one are indented, so nothing is wasted on the others.
+            let row_inset = if icon > 0 && row.icon.is_some() {
+                icon_inset
+            } else {
+                0
+            };
+            let budget = if row.slider.is_some() {
+                label_column - row_inset
+            } else {
+                (content - row_inset - value_px_width - if value_px_width > 0 { gap } else { 0 })
+                    .max(1)
+            }
+            .max(1);
+            let label_x = padding + row_inset;
+
+            // The row's icon, resolved the way the launcher resolves one. The
+            // initial tile is the fallback, so a row with an icon name that has
+            // no artwork still shows something rather than an empty gap.
+            if icon > 0
+                && let Some(name) = row.icon.as_deref()
+            {
+                let side = icon as u16;
+                self.icons.set_rounding(theme);
+                let initial = row
+                    .label
+                    .chars()
+                    .next()
+                    .map(|ch| ch.to_string())
+                    .unwrap_or_default();
+                let raster = match self.icons.themed(Some(theme), name, side) {
+                    Some(raster) => raster,
+                    None => self.icons.placeholder(side, theme, text, &initial),
+                };
+                let icon_y = top + (row_h - icon) / 2;
+                crate::decor::blit(
+                    &mut canvas,
+                    &raster,
+                    padding,
+                    icon_y,
+                    if row.off { 0.6 } else { 1.0 },
+                );
+            }
+
+            let label = ellipsize(text, &row.label, label_px, budget as f32);
+            self.labels.push(label.clone());
             text.draw(
                 &mut canvas,
                 &label,
-                padding as f32,
+                label_x as f32,
                 baseline,
                 label_px,
                 label_colour,
@@ -987,9 +1087,13 @@ mod tests {
             dirty: true,
             kind: "test",
             max_volume: metrics.max_volume.clamp(1.0, 150.0) as u8,
+            icons: crate::icons::IconCache::new(),
+            labels: Vec::new(),
         }
     }
 
+    /// The rows the dump and several tests share, with one application that has
+    /// an icon so the icon column and the plain-row label budget are exercised.
     pub(super) fn sound_rows() -> Vec<PanelRow> {
         vec![
             PanelRow::heading("Outputs"),
@@ -1019,7 +1123,8 @@ mod tests {
                     target: PanelTarget::Stream(12),
                     volume: 100,
                 },
-            ),
+            )
+            .with_icon("viber"),
             PanelRow::slider(
                 "Trivalent",
                 50,
@@ -1516,6 +1621,133 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_row_gets_the_whole_width_for_its_label() {
+        // The bug this guards: a row with no slider was ellipsised to the
+        // slider column anyway, so a wired interface name came out as
+        // "enp37…" while the row had a hundred pixels of empty space beside it.
+        let mut theme = theme();
+        let text = text();
+        let name = "enp37s0f0np0u1u2c2";
+        let rows = vec![PanelRow::heading("Wired"), PanelRow::row(name, "connected")];
+        let mut panel = headless(rows, "Ethernet");
+        panel.draw(&mut theme, &text);
+        assert_eq!(
+            panel.labels[1], name,
+            "the whole interface name, not an ellipsis"
+        );
+    }
+
+    #[test]
+    fn a_plain_row_is_not_clipped_by_a_stingy_label_share() {
+        // `label_share` exists to stop a slider's label running into the track.
+        // A row with no track has nothing to collide with, so a theme that sets
+        // a small share must not shorten it.
+        let mut theme = theme();
+        let text = text();
+        let stingy = crate::theme::Panel {
+            label_share: 0.1,
+            ..crate::theme::Panel::default()
+        };
+        let rows = vec![PanelRow::row("enp37s0f0np0", "connected")];
+        let mut panel = headless_with(&stingy, rows, "Ethernet", 1.0);
+        panel.draw(&mut theme, &text);
+        assert_eq!(panel.labels[0], "enp37s0f0np0");
+    }
+
+    #[test]
+    fn a_slider_label_does_keep_to_the_shared_column() {
+        // The other half of the rule: slider labels share one column, so the
+        // tracks line up and a long one is shortened instead of running over
+        // the track.
+        let mut theme = theme();
+        let text = text();
+        let rows = vec![
+            PanelRow::slider(
+                "A very long output name that cannot fit in the column",
+                50,
+                PanelAction::SetVolume {
+                    target: PanelTarget::Sink(0),
+                    volume: 50,
+                },
+            ),
+            PanelRow::slider(
+                "Short",
+                50,
+                PanelAction::SetVolume {
+                    target: PanelTarget::Sink(1),
+                    volume: 50,
+                },
+            ),
+        ];
+        let mut panel = headless(rows, "Sound");
+        let raster = panel.draw(&mut theme, &text);
+        assert!(
+            panel.labels[0].ends_with('…'),
+            "a long slider label is shortened: {:?}",
+            panel.labels[0]
+        );
+        assert_eq!(panel.labels[1], "Short");
+        assert_eq!(
+            panel.slots[0].track.map(|track| track.0),
+            panel.slots[1].track.map(|track| track.0),
+            "both tracks start at the same x"
+        );
+        assert!(raster.width > 0);
+    }
+
+    #[test]
+    fn a_row_with_an_icon_draws_one_and_keeps_its_label() {
+        let mut theme = theme();
+        let text = text();
+        let plain = vec![PanelRow::slider(
+            "Trivalent",
+            50,
+            PanelAction::SetVolume {
+                target: PanelTarget::Stream(3),
+                volume: 50,
+            },
+        )];
+        let iconic = vec![plain[0].clone().with_icon("no-such-icon-anywhere")];
+
+        let mut without = headless(plain, "Sound");
+        let a = without.draw(&mut theme, &text);
+        let mut with = headless(iconic, "Sound");
+        let b = with.draw(&mut theme, &text);
+
+        assert_eq!(with.labels[0], "Trivalent", "the label still fits");
+        assert!(
+            differing_pixels(&a, &b) > 20,
+            "the icon column is drawn, not just reserved"
+        );
+    }
+
+    #[test]
+    fn the_icon_column_does_not_push_the_value_off_the_row() {
+        let mut theme = theme();
+        let text = text();
+        let rows = vec![
+            PanelRow::slider(
+                "Trivalent",
+                50,
+                PanelAction::SetVolume {
+                    target: PanelTarget::Stream(3),
+                    volume: 50,
+                },
+            )
+            .with_icon("no-such-icon-anywhere")
+            .with_selected(true),
+            PanelRow::row("enp37s0f0np0", "connected").with_icon("no-such-icon-anywhere"),
+        ];
+        let mut panel = headless(rows, "Sound");
+        panel.draw(&mut theme, &text);
+        assert_eq!(panel.labels[1], "enp37s0f0np0");
+        // The track still starts after the icon and the label, and stays wide
+        // enough to be dragged.
+        let (start, width) = panel.slots[0].track.expect("a track");
+        assert!(start > 0 && width > 20, "track at {start} wide {width}");
+    }
+
+    #[test]
     fn a_slider_moves_under_the_pointer_without_waiting_for_the_backend() {
         // The bug this guards: the row only changed when the monitor published
         // a new state, so a drag looked completely dead until the sound server
@@ -1714,7 +1946,32 @@ mod visual {
         );
     }
 
+    /// The network panel, with interface names of the length the kernel
+    /// actually produces. `PANEL_KIND=ethernet` picks the wired-only panel.
+    #[test]
+    #[ignore]
+    fn dump_a_network_panel() {
+        let scale = std::env::var("PANEL_SCALE")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1.0);
+        let rows = vec![
+            PanelRow::heading("Interfaces"),
+            PanelRow::row("Wi-Fi", "home").with_selected(true),
+            PanelRow::row("enp37s0f0np0", "connected").with_selected(true),
+            PanelRow::row("enp37s0f0np0u1u2c2", "unplugged"),
+        ];
+        dump_rows(rows, "Network", "", scale);
+    }
+
     fn dump(scale: f64) {
+        // The same rows the real sound panel builds, so the picture cannot
+        // drift from what ships.
+        let rows = super::tests::sound_rows();
+        dump_rows(rows, "Sound", "pactl", scale);
+    }
+
+    fn dump_rows(rows: Vec<PanelRow>, title: &str, subtitle: &str, scale: f64) {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("themes/maverick");
         let config = crate::theme::ThemeConfig {
             name: dir.display().to_string(),
@@ -1723,15 +1980,12 @@ mod visual {
         let mut theme = Theme::load(&config, 12, true).expect("theme");
         let text = TextEngine::new("").expect("font");
 
-        // The same rows the real sound panel builds, so the picture cannot
-        // drift from what ships.
-        let rows = super::tests::sound_rows();
         let metrics = crate::theme::Panel::default();
         let (width, height) = measure(&metrics, &rows, scale);
         let mut panel = Panel {
             window: 0,
-            title: "Sound".into(),
-            subtitle: "pactl".into(),
+            title: title.into(),
+            subtitle: subtitle.into(),
             rows,
             geometry: (0, 0, width, height),
             scale,
@@ -1741,8 +1995,10 @@ mod visual {
             hover: Some(3),
             last_uploaded: None,
             dirty: true,
-            kind: "sound",
+            kind: "test",
             max_volume: metrics.max_volume.clamp(1.0, 150.0) as u8,
+            icons: crate::icons::IconCache::new(),
+            labels: Vec::new(),
         };
         let raster = panel.draw(&mut theme, &text);
 
@@ -1759,11 +2015,12 @@ mod visual {
                 "row"
             };
             eprintln!(
-                "  [{index}] {kind:<8} y={:>3}..{:>3} track={:?} label={:?}",
+                "  [{index}] {kind:<8} y={:>3}..{:>3} track={:?} label={:?} shown={:?}",
                 slot.top,
                 slot.top + slot.height,
                 slot.track,
-                row.label
+                row.label,
+                panel.labels.get(index)
             );
         }
 
