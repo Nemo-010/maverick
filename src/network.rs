@@ -60,6 +60,11 @@ pub struct NetworkState {
     pub interfaces: Vec<Interface>,
     /// A wireless interface exists.
     pub wifi: bool,
+    /// The wireless radio is switched on, from rfkill. This is the radio, not
+    /// the association: a laptop with the radio on but no network is
+    /// `wifi_on` and not `wifi_connected`. Machines with no rfkill entry for
+    /// Wi-Fi report the interface's own up state instead.
+    pub wifi_on: bool,
     /// A wireless interface is associated and up.
     pub wifi_connected: bool,
     /// The SSID of the first associated wireless interface.
@@ -90,6 +95,76 @@ impl NetworkState {
             .iter()
             .filter(|interface| interface.kind == LinkKind::Wired)
     }
+}
+
+/// The shell command that switches the wireless radio on or off.
+///
+/// Reading state never runs a process; changing it has to. The kernel reserves
+/// that for `CAP_NET_ADMIN`, so a click asks the smallest tool that can do it:
+/// the session manager's own `nmcli` when it is installed (unprivileged, and it
+/// asks polkit), then the rfkill switch the hardware key uses, then the
+/// interface itself. Each step is tried in order and the first that works wins,
+/// so a machine without NetworkManager is not left with a dead click.
+pub fn wifi_toggle(state: &NetworkState) -> Option<String> {
+    let interface = state.wireless().map(|interface| quote(&interface.name));
+    let (radio, device) = if state.wifi_on {
+        ("off", "down")
+    } else {
+        ("on", "up")
+    };
+    let mut steps = vec![format!("nmcli radio wifi {radio} 2>/dev/null")];
+    steps.push(format!(
+        "rfkill {} wifi 2>/dev/null",
+        if state.wifi_on { "block" } else { "unblock" }
+    ));
+    if let Some(name) = interface {
+        steps.push(format!("ip link set dev {name} {device}"));
+    }
+    Some(steps.join(" || "))
+}
+
+/// The shell command that brings the wired link up or down.
+///
+/// The interface a click acts on is the one that is carrying traffic, or the
+/// first one when none is, so a machine with two ports toggles the port the
+/// icon is reporting on.
+pub fn ethernet_toggle(state: &NetworkState) -> Option<String> {
+    let interface = state
+        .wired()
+        .find(|interface| interface.up && interface.carrier)
+        .or_else(|| state.wired().next())?;
+    let name = quote(&interface.name);
+    if interface.up {
+        Some(format!(
+            "nmcli device disconnect {name} 2>/dev/null || ip link set dev {name} down"
+        ))
+    } else {
+        Some(format!(
+            "nmcli device connect {name} 2>/dev/null || ip link set dev {name} up"
+        ))
+    }
+}
+
+/// The shell command that switches the Bluetooth radio over.
+///
+/// `currently_on` is what the bar is showing: a click flips the switch, so the
+/// command is the opposite. rfkill is the only tool every distribution agrees on
+/// for this — there is no Bluetooth equivalent of `ip link` — and it is the same
+/// switch the hardware key flips.
+pub fn bluetooth_toggle(currently_on: bool) -> String {
+    format!(
+        "rfkill {} bluetooth",
+        if currently_on { "block" } else { "unblock" }
+    )
+}
+
+/// An interface name as a shell word.
+///
+/// Kernel interface names cannot contain a quote or a space, but a click is a
+/// shell command line, so the value is quoted and any quote is dropped rather
+/// than allowed to close the string.
+fn quote(name: &str) -> String {
+    format!("'{}'", name.replace('\'', ""))
 }
 
 #[derive(Default)]
@@ -147,10 +222,27 @@ impl NetworkHost {
             .unwrap_or(0)
     }
 
-    /// Re-read now, for a click that should not wait for the next poll.
-    pub fn refresh(&self) {
-        let state = read_state(Path::new("/"));
-        publish(&self.shared, state);
+    /// Re-read shortly after a command that changes a link.
+    ///
+    /// A toggle is a child process, so the change lands after the click
+    /// returns. Reading once immediately would usually see the old state and
+    /// then wait for the two-second poll, so the bar lags a click by up to two
+    /// seconds, which reads as "the click did nothing". A pair of reads on a
+    /// throwaway thread catches the change as it lands, and the poll remains
+    /// the fallback for anything slower.
+    pub fn refresh_soon(&self) {
+        let shared = Arc::clone(&self.shared);
+        let spawned = std::thread::Builder::new()
+            .name("maverick-network-recheck".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                publish(&shared, read_state(Path::new("/")));
+                std::thread::sleep(Duration::from_millis(450));
+                publish(&shared, read_state(Path::new("/")));
+            });
+        if let Err(err) = spawned {
+            tracing::warn!(%err, "cannot re-read the link state after a click");
+        }
     }
 }
 
@@ -205,6 +297,7 @@ pub fn read_state(root: &Path) -> NetworkState {
     let (bluetooth, bluetooth_on) = read_bluetooth(root);
     state.bluetooth = bluetooth;
     state.bluetooth_on = bluetooth_on;
+    state.wifi_on = wifi_radio_on(root, &state);
 
     state
 }
@@ -362,6 +455,52 @@ fn bluetooth_unblocked(root: &Path) -> bool {
     true
 }
 
+/// Whether the wireless radio is switched on.
+///
+/// A Wi-Fi rfkill switch is the authority when there is one: it is what the
+/// hardware key and `rfkill block wifi` act on, and an interface that is
+/// administratively down while the radio is on is a different thing from a
+/// radio that is switched off. A driver with no rfkill entry falls back to the
+/// interface's own state, and a machine with no wireless interface at all is
+/// off.
+fn wifi_radio_on(root: &Path, state: &NetworkState) -> bool {
+    if !state.wifi {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(root.join("sys/class/rfkill")) else {
+        return state
+            .wireless()
+            .is_some_and(|interface| interface.up || interface.carrier);
+    };
+    let mut found = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let kind = read_trimmed(&path.join("type")).unwrap_or_default();
+        if kind != "wlan" && kind != "wifi" {
+            continue;
+        }
+        found = true;
+        let blocked = |name: &str| {
+            read_trimmed(&path.join(name))
+                .map(|value| value != "0")
+                .unwrap_or(false)
+        };
+        if blocked("hard") {
+            return false;
+        }
+        if blocked("soft") {
+            // A soft block is "the radio is off"; the next entry cannot undo it.
+            return false;
+        }
+    }
+    if found {
+        return true;
+    }
+    state
+        .wireless()
+        .is_some_and(|interface| interface.up || interface.carrier)
+}
+
 /// The SSID an interface is joined to, via the wireless-extensions ioctl.
 ///
 /// This is the only part of the network state that sysfs does not carry. It is
@@ -457,6 +596,134 @@ fn fixture(files: &[(&str, &str)]) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A state with one interface of each kind, for the command builders, which
+    /// only read names and flags.
+    fn mixed() -> NetworkState {
+        let interface = |name: &str, kind, up, carrier| Interface {
+            name: name.to_string(),
+            kind,
+            up,
+            carrier,
+            ssid: (kind == LinkKind::Wifi && carrier).then(|| "home".to_string()),
+            signal: (kind == LinkKind::Wifi && carrier).then_some(70),
+        };
+        NetworkState {
+            interfaces: vec![
+                interface("enp3s0", LinkKind::Wired, true, true),
+                interface("enp3s1", LinkKind::Wired, false, false),
+                interface("wlan0", LinkKind::Wifi, true, true),
+            ],
+            wifi: true,
+            wifi_on: true,
+            wifi_connected: true,
+            ssid: Some("home".into()),
+            signal: Some(70),
+            ethernet: true,
+            ethernet_up: true,
+            bluetooth: true,
+            bluetooth_on: true,
+        }
+    }
+
+    #[test]
+    fn switching_wifi_off_tries_the_session_manager_then_the_kernel() {
+        let line = wifi_toggle(&mixed()).expect("a command");
+        // The order matters: polkit first, so a normal session does not need
+        // root, and the kernel last so a machine without NetworkManager is not
+        // left with a dead click.
+        let off = line.find("nmcli radio wifi off").expect("nmcli first");
+        let rfkill = line.find("rfkill block wifi").expect("rfkill second");
+        let link = line.find("ip link set dev 'wlan0' down").expect("ip last");
+        assert!(off < rfkill && rfkill < link, "wrong order: {line}");
+    }
+
+    #[test]
+    fn switching_wifi_on_undoes_exactly_what_off_did() {
+        let mut state = mixed();
+        state.wifi_on = false;
+        state.wifi_connected = false;
+        let line = wifi_toggle(&state).expect("a command");
+        assert!(line.contains("nmcli radio wifi on"), "{line}");
+        assert!(line.contains("rfkill unblock wifi"), "{line}");
+        assert!(line.contains("ip link set dev 'wlan0' up"), "{line}");
+    }
+
+    #[test]
+    fn the_wired_toggle_acts_on_the_port_the_icon_reports() {
+        // enp3s1 is down and unplugged; the click must not switch off the port
+        // that is carrying traffic, and must not switch on the wrong one.
+        let mut state = mixed();
+        let line = ethernet_toggle(&state).expect("a command");
+        assert!(line.contains("'enp3s0'"), "the connected port: {line}");
+        assert!(line.contains("nmcli device disconnect"), "{line}");
+        assert!(line.contains("ip link set dev 'enp3s0' down"), "{line}");
+
+        // With nothing connected, the first interface is the one to bring up.
+        state.interfaces[0].up = false;
+        state.interfaces[0].carrier = false;
+        let line = ethernet_toggle(&state).expect("a command");
+        assert!(line.contains("'enp3s0'"), "{line}");
+        assert!(line.contains("ip link set dev 'enp3s0' up"), "{line}");
+        assert!(line.contains("nmcli device connect"), "{line}");
+    }
+
+    #[test]
+    fn a_machine_with_no_wired_port_has_no_wired_toggle() {
+        let mut state = mixed();
+        state
+            .interfaces
+            .retain(|interface| interface.kind != LinkKind::Wired);
+        assert_eq!(ethernet_toggle(&state), None);
+    }
+
+    #[test]
+    fn the_bluetooth_switch_is_the_one_the_hardware_key_flips() {
+        // The argument is the current state, so the command is the opposite of
+        // it: a second click undoes the first.
+        assert_eq!(bluetooth_toggle(true), "rfkill block bluetooth");
+        assert_eq!(bluetooth_toggle(false), "rfkill unblock bluetooth");
+    }
+
+    #[test]
+    fn an_interface_name_cannot_close_the_shell_quote() {
+        // Kernel names cannot contain a quote, but the value still ends up in a
+        // shell command line, so it is stripped rather than trusted.
+        assert_eq!(quote("wlan0"), "'wlan0'");
+        assert_eq!(quote("w'lan0"), "'wlan0'");
+        assert_eq!(quote("a b"), "'a b'");
+    }
+
+    #[test]
+    fn the_wifi_radio_is_read_from_rfkill_not_from_the_association() {
+        // A radio that is switched off has no association, so `wifi_connected`
+        // alone would report "off" for an interface that is merely idle. The
+        // rfkill switch is what the toggle acts on, so it is what the click
+        // must be decided from.
+        let root = fixture(&[
+            ("sys/class/net/wlan0/operstate", "down\n"),
+            ("sys/class/net/wlan0/wireless/", ""),
+            ("sys/class/rfkill/rfkill0/type", "wlan\n"),
+            ("sys/class/rfkill/rfkill0/soft", "0\n"),
+            ("sys/class/rfkill/rfkill0/hard", "0\n"),
+        ]);
+        let state = read_state(&root);
+        assert!(state.wifi);
+        assert!(state.wifi_on, "the radio is on although nothing is joined");
+        assert!(!state.wifi_connected);
+        let _ = std::fs::remove_dir_all(&root);
+
+        let root = fixture(&[
+            ("sys/class/net/wlan0/operstate", "down\n"),
+            ("sys/class/net/wlan0/wireless/", ""),
+            ("sys/class/rfkill/rfkill0/type", "wlan\n"),
+            ("sys/class/rfkill/rfkill0/soft", "1\n"),
+            ("sys/class/rfkill/rfkill0/hard", "0\n"),
+        ]);
+        let state = read_state(&root);
+        assert!(!state.wifi_on, "a soft block is the radio switched off");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_wired_link_with_a_carrier_is_up() {

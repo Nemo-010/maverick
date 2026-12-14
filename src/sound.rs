@@ -106,6 +106,10 @@ pub struct Stream {
     pub app: String,
     /// The icon the application published, when it did.
     pub icon: Option<String>,
+    /// `application.process.binary`: the executable behind the stream. It is
+    /// the most reliable way to find the application's desktop entry, since a
+    /// process name often differs from the name the entry advertises.
+    pub binary: Option<String>,
     pub volume: u8,
     pub muted: bool,
     /// Which sink it is playing to.
@@ -678,10 +682,12 @@ pub fn parse_pactl_stream_list(text: &str) -> Vec<Stream> {
             .or_else(|| field(block, "media.name"))
             .unwrap_or_else(|| format!("Stream {index}"));
         let icon = field(block, "application.icon_name");
+        let binary = field(block, "application.process.binary");
         streams.push(Stream {
             index,
             app,
             icon,
+            binary,
             volume,
             muted,
             sink,

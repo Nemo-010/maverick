@@ -164,7 +164,21 @@ ellipsised instead of running under the slider.
 What the pointer does is fixed, not themed. Rows that respond take the hover
 wash and, for a slider, the hand cursor; a heading takes neither, and clicking
 one keeps the panel open because it is part of the panel, not the desktop behind
-it. Only a click on the panel's own background dismisses it.
+it. The panel's own background dismisses it, and so does a click anywhere else on
+the desktop, the way a menu closes.
+
+A row can also carry an application icon: `icon_size` is its box and `icon_gap`
+the space before the label. The panel resolves it exactly as the launcher does —
+the icon name the application published, then its desktop entry's `Icon=`, then
+the initial-letter tile in `[paint] placeholder` — so a theme that restyles
+launcher icons restyles these too. `[bar.module_options.sound] icons = false`
+turns the column off, which is the same key the launcher uses.
+
+The label column is shared by the rows that have a slider, so every track starts
+at the same x; `label_share` caps it and `min_track` keeps the slider draggable
+when a theme raises that cap. A row with no slider is not clipped to that column:
+it has no track to collide with, so its label uses the whole width up to its
+value, which is what keeps a long interface name intact.
 
 ## Sizes (`[metrics]`)
 
@@ -182,7 +196,7 @@ used, exactly like `[bar] height` and `[decorations] title_height`.
 | `metrics.frame` | fallback radius, title font scale and floor, title inset, pin underline, button glyph proportions, rim width, pulse thickness/inset/fade/widths, button opacities, corner arc margin |
 | `metrics.placeholder` | initial letter scale |
 | `metrics.thumbnail` | window preview size, title row, padding, font |
-| `metrics.panel` | the volume and network panels: width, header, row, separator and section-heading heights, heading font and gap, fonts, value column, label share, slider track height and knob radius, row inset, slider opacities, and `max_volume` (the slider's ceiling, 100 = unity gain) |
+| `metrics.panel` | the volume and network panels: width, header, row, separator and section-heading heights, heading font and gap, fonts, value column, label share, minimum track, icon size and gap, slider track height and knob radius, row inset, slider opacities, and `max_volume` (the slider's ceiling, 100 = unity gain) |
 
 `[bar] font`, `font_size`, `height` and `margin` and the `[decorations]` sizes
 are configuration rather than theme, because they describe the layout the user

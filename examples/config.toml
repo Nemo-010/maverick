@@ -47,12 +47,21 @@ format = "%a %d %b %H:%M"
 
 # The sound module reads its backend from what answers, not from what is
 # installed: pactl first (it can list outputs and applications and streams
-# changes), then wpctl, then amixer. Clicking it opens a panel with one slider
-# per output and one per application that is playing.
+# changes), then wpctl, then amixer. Left click mutes or unmutes the default
+# output; right click opens a panel with one slider per output and one per
+# application that is playing.
 [bar.module_options.sound]
 # The loudest the sliders may ask for. 100 is unity gain; raise it to allow
 # overdrive up to 150 on a sound server that supports it.
 max_volume = 100
+# Show each application's icon in the sound panel, resolved the way the
+# launcher resolves one. Default: true.
+icons = true
+
+# The status and ethernet icons switch the thing they report on: left click
+# turns the radio or the cable off or on, right click opens the panel. The
+# switch prefers the session manager's own tool (nmcli, which asks polkit) and
+# falls back to rfkill and `ip link`, which need permission to change the link.
 
 [bar.module_options.launcher]
 # Show application icons on the left of launcher rows. Default: true.

@@ -276,7 +276,8 @@ metrics_group! {
     /// group: a header row, one row per control, and a slider whose track height
     /// and knob size are what make it usable at 1x and at 2x.
     Panel, PanelPatch, "Overrides for [`Panel`].", {
-        /// Width of the panel before it is grown to fit its labels.
+        /// Width of the panel. Labels shorten to fit it rather than widening
+        /// it, so a panel under the bar always hangs inside the output.
         width: f64 = 280.0,
         /// Height of the title row at the top.
         header_height: f64 = 30.0,
@@ -328,6 +329,15 @@ metrics_group! {
         /// The rest is the slider and the value column; a label wider than this
         /// is ellipsised rather than allowed to run over them.
         label_share: f64 = 0.45,
+        /// Side of the square an application icon occupies in a row. `0` hides
+        /// the icon column entirely.
+        icon_size: f64 = 16.0,
+        /// Gap between a row's icon and its label.
+        icon_gap: f64 = 6.0,
+        /// The narrowest a slider track may be before a label is shortened
+        /// instead. This is what keeps a slider draggable in a panel that is
+        /// full of long labels.
+        min_track: f64 = 56.0,
     }
 }
 

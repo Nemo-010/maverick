@@ -3615,7 +3615,7 @@ impl Wm {
             && self
                 .bars
                 .iter()
-                .any(|bar| bar.popup_open() || bar.calendar_open())
+                .any(|bar| bar.popup_open() || bar.calendar_open() || bar.panel_open())
         {
             let mut bars = std::mem::take(&mut self.bars);
 
@@ -4078,11 +4078,9 @@ impl Wm {
 
         // A click on a client, the desktop or anything else dismisses an open
         // menu or calendar: both are modal to the pointer by convention.
-        if self
-            .bars
-            .iter()
-            .any(|bar| bar.popup_open() || bar.calendar_open() || bar.thumbnails_open())
-        {
+        if self.bars.iter().any(|bar| {
+            bar.popup_open() || bar.calendar_open() || bar.thumbnails_open() || bar.panel_open()
+        }) {
             let mut bars = std::mem::take(&mut self.bars);
 
             for bar in &mut bars {
