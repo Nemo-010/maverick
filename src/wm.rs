@@ -2048,11 +2048,13 @@ impl Wm {
         );
 
         if !floating {
-            // Floating windows stay above tiled ones (i3's rule). Raising a
-            // tiled window - a focus change, a map - must not cover them, so
-            // the visible floaters come back up over it in their own order and
-            // get new stack numbers, which keeps hit testing agreeing with
-            // what is on screen.
+            // The layer order is tiled frames < tab strips < floating windows
+            // < fullscreen/pinned. Raising a tiled window must not cover the
+            // tab strip over its container or the floaters over it, so both
+            // come back up, each in its own order; the floaters get new stack
+            // numbers, which keeps hit testing agreeing with what is on
+            // screen.
+            self.raise_tab_bars();
             let current = self.current_workspace;
             let mut floaters: Vec<(u64, usize)> = self
                 .clients
@@ -2081,6 +2083,16 @@ impl Wm {
 
         self.restack_above();
         self.update_client_list();
+    }
+
+    /// Put the tab strips above the tiled frames.
+    fn raise_tab_bars(&self) {
+        for bar in &self.tab_bars {
+            let _ = self.x11.conn.configure_window(
+                bar.window,
+                &ConfigureWindowAux::new().stack_mode(x11rb::protocol::xproto::StackMode::ABOVE),
+            );
+        }
     }
 
     /// Pinned clients stay above ordinary focus raises.
@@ -2599,10 +2611,15 @@ impl Wm {
         (height.round() as i32).max(1)
     }
 
-    /// Restore the layer order after a layout pass: tab strips above the tiled
-    /// frames, floating windows above the strips, fullscreen and pinned
-    /// windows above everything.
+    /// Restore the layer order after a layout pass. The layers are explicit:
+    /// tiled frames at the bottom, then the tab strips, then floating windows
+    /// in their own order, then fullscreen and pinned windows.
     fn restack_layers(&mut self) {
+        // Tab strips sit directly above the tiled frames. They never overlap a
+        // tiled frame in the current layout, but raising them here makes the
+        // order a property of this function rather than of whichever window
+        // happened to be mapped last.
+        self.raise_tab_bars();
         let current = self.current_workspace;
         let mut floating: Vec<(u64, Window)> = self
             .clients
@@ -4464,14 +4481,27 @@ impl Wm {
         self.x11.flush();
     }
 
-    /// Set the focused floating window's client size in pixels
-    /// (`resize:set 708 385`).
+    /// Whether the focused window can take a free geometry right now: it is a
+    /// floating window on a tiled workspace, or the workspace is in stacking
+    /// mode, where every window is free-positioned.
+    fn can_position_freely(&self, index: usize) -> bool {
+        let client = &self.clients[index];
+        is_floating(client) || self.workspaces[client.workspace].mode == LayoutMode::Stacking
+    }
+
+    /// Set the focused window's client size in pixels (`resize:set 708 385`).
+    ///
+    /// Acts on a floating window, and on any window in stacking mode: there is
+    /// no tiled slot for the layout to undo it, so the default
+    /// `floating:toggle, resize:set 708 385, move:center` binding does the
+    /// resize-and-centre half in the default stacking mode even though
+    /// `floating:toggle` has nothing to do there.
     fn resize_set(&mut self, width: Option<i32>, height: Option<i32>) {
         let Some(window) = self.focus else { return };
         let Some(index) = self.clients.iter().position(|c| c.window == window) else {
             return;
         };
-        if !is_floating(&self.clients[index]) {
+        if !self.can_position_freely(index) {
             return;
         }
         let hints = self.clients[index].hints;
@@ -4497,13 +4527,14 @@ impl Wm {
         self.x11.flush();
     }
 
-    /// Centre the focused floating window in its work area (`move:center`).
+    /// Centre the focused window in its work area (`move:center`). Works on a
+    /// floating window and on any window in stacking mode, like [`resize_set`](Self::resize_set).
     fn center_focused(&mut self) {
         let Some(window) = self.focus else { return };
         let Some(index) = self.clients.iter().position(|c| c.window == window) else {
             return;
         };
-        if !is_floating(&self.clients[index]) {
+        if !self.can_position_freely(index) {
             return;
         }
         self.center_client(index);
@@ -4616,10 +4647,21 @@ impl Wm {
         self.x11.flush();
     }
 
-    /// A tiled window on `workspace` to open the next one beside. It may be an
-    /// inactive tab: un-floating a window next to the tabbed container's last
-    /// window should join that container, not pop out beside it.
+    /// A tiled window on `workspace` to open the next one beside.
+    ///
+    /// The tree's active leaf comes first: that is the window the workspace is
+    /// showing, so a window that joins it lands in the same container - inside
+    /// a tabbed or stacked wrapper as another tab, not beside the wrapper.
+    /// Failing that (for instance the active leaf is the window being placed)
+    /// it falls back to the most recently focused tiled window in the tree.
     fn tiled_anchor(&self, workspace: usize, exclude: Option<Window>) -> Option<Window> {
+        let tiling = &self.workspaces[workspace].tiling;
+        if let Some(active) = tiling.active_leaf()
+            && Some(active) != exclude
+            && tiling.contains(active)
+        {
+            return Some(active);
+        }
         self.clients
             .iter()
             .filter(|client| {
@@ -4627,7 +4669,7 @@ impl Wm {
                     && !client.hidden
                     && client.tiles()
                     && Some(client.window) != exclude
-                    && self.workspaces[workspace].tiling.contains(client.window)
+                    && tiling.contains(client.window)
             })
             .max_by_key(|client| client.stack)
             .map(|client| client.window)
@@ -4688,9 +4730,13 @@ impl Wm {
         let client = &self.clients[client_index];
         let _ = self.set_wm_state(client, 3);
         if tileable {
-            // Appended at the end of the target workspace's tree, the way i3
-            // attaches a moved container to the workspace.
-            self.workspaces[index].tiling.insert(window, None);
+            // i3 moves a container to the target workspace's focused (active)
+            // window: `con_descend_focused(workspace)` then attach beside it.
+            // Using that anchor is what makes a window moved onto a tabbed or
+            // stacked workspace join that container as another tab, instead of
+            // being appended beside the wrapper at the workspace root.
+            let anchor = self.tiled_anchor(index, Some(window));
+            self.workspaces[index].tiling.insert(window, anchor);
         }
         self.write_net_wm_state(client_index);
         self.focus = None;
@@ -6087,6 +6133,13 @@ fn parse_resize_set(text: &str) -> Option<Action> {
 
 /// A window that floats rather than taking a slot in the tiling tree: a window
 /// the user floated, or a dialog/transient that never tiles.
+///
+/// This deliberately covers both causes. `Client::floating` records the user's
+/// choice (set by `floating:toggle`); `!can_tile()` is a property of the
+/// window (a dialog or transient). Every caller treats the two the same - they
+/// keep their own geometry, stay above tiled windows and are not in the tree -
+/// so asking "does this window float" is `is_floating`, and mutating the
+/// user's choice is `client.floating`.
 fn is_floating(client: &Client) -> bool {
     client.floating || !client.can_tile()
 }

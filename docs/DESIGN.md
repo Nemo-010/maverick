@@ -157,7 +157,14 @@ to it are unit-tested without a display.
   the only child of the workspace root, which splits along
   `[layouts.tiling] default_orientation` (horizontal on a wide output). A
   second window therefore opens to the right; a third opens beside whichever
-  window has focus.
+  window has focus. A window with no focused anchor - moved in from another
+  workspace, or opened while nothing in the tree has focus - is placed beside
+  the tree's active leaf (the same thing i3's `con_descend_focused(workspace)`
+  names), so it joins a tabbed or stacked workspace container as another tab
+  instead of being appended beside the wrapper at the root.
+* **Closing and moving out** removes empty containers and flattens a redundant
+  pair of single-child splits of opposite axes (`H [ A, V [ H [ B, C ] ] ]`
+  becomes `H [ A, B, C ]`), i3's `tree_flatten`.
 * **`split toggle`** (`super+z`) wraps the focused window in a container of the
   opposite axis, so the next window opens below it instead of beside it; on a
   single-child split container it flips that container's axis instead.
@@ -219,6 +226,15 @@ it is in. `super+space` (`layout:toggle`) switches a workspace between the two,
 each mode using its own `[layouts.*]` options. The tree is kept up to date even
 while a workspace is in stacking mode, so switching to tiling has every window
 in place.
+
+Switching modes is not a geometry round trip: leaving tiling keeps the geometry
+the layout last gave each window (it is not restored to wherever the window was
+before it was tiled), and entering tiling discards the free position until the
+window is floated again. In stacking mode every window is already free-positioned,
+so `floating:toggle` has nothing to toggle there and is a no-op; `resize:set` and
+`move:center` still act on the focused window, which is why the default
+`shift+space` binding (float, resize to 708x385, centre) resizes and centres in
+the default stacking mode as well.
 
 ### The bar
 

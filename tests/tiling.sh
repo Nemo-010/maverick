@@ -331,5 +331,63 @@ key alt+space
     fail "toggling stacking and back changed the tiling layout: $(frame_of delta) != $before_l2"
 echo "alt+space (layout:toggle) leaves tiling and returns to the same layout"
 
+# --- 10. Moving a window into a tabbed workspace joins the tabs -----------
+# Workspace 3 starts empty; put one window on it, wrap the workspace root in
+# tabs, then move a window from workspace 1 there. The moved window must become
+# another tab in that container, not a sibling beside it at the workspace root.
+key alt+3
+sleep 0.3
+spawn echo1
+key alt+r
+key alt+1
+sleep 0.3
+focus_window charlie
+key alt+shift+3
+sleep 0.4
+key alt+3
+sleep 0.5
+strip=$(xwininfo -root -tree | sed -n 's/^ *\(0x[0-9a-f]*\) "maverick tabbar".*/\1/p' | head -1)
+[ -n "$strip" ] || fail "workspace 3's tab strip is missing after moving a window in"
+viewable=0
+for name in echo1 charlie; do
+    [ "$(mapped "$name")" = "yes" ] && viewable=$((viewable + 1))
+done
+[ "$viewable" -eq 1 ] || fail "a tabbed workspace should show one of its two windows, $viewable are mapped"
+moved=$(mapped charlie)
+[ "$moved" = "yes" ] || fail "the window moved in should be the active tab (charlie mapped=$moved)"
+read -r sx sy sw sh <<EOF
+$(xwininfo -id "$strip" | awk '/Absolute upper-left X/{x=$4}/Absolute upper-left Y/{y=$4}/Width:/{w=$2}/Height:/{h=$2}END{print x, y, w, h}')
+EOF
+cx2=$(fx charlie); cy2=$(fy charlie); cw2=$(fw charlie)
+[ "$cy2" -ge $((sy + sh)) ] || fail "the tabbed window's frame starts above the strip bottom ($cy2 < $((sy + sh)))"
+[ "$cw2" -ge $((sw - 20)) ] || fail "the moved window is not in the tabbed slot (width $cw2, strip $sw)"
+before_x=$cx2; before_y=$cy2
+key alt+Left
+[ "$(active)" = "echo1" ] || fail "focus left in the tabbed container gave $(active), not echo1"
+[ "$(mapped echo1)" = "yes" ] || fail "alt+Left should show echo1's tab"
+[ "$(mapped charlie)" = "no" ] || fail "alt+Left should hide charlie's tab"
+[ "$(fx echo1)" = "$before_x" ] && [ "$(fy echo1)" = "$before_y" ] || \
+    fail "switching tabs moved the slot ($(fx echo1),$(fy echo1) vs $before_x,$before_y)"
+echo "a window moved into a tabbed workspace joins the tab container"
+
+# --- 11. Stacking mode: shift+space still resizes and centres -----------
+# charlie moved to workspace 3 above, so delta is the window on workspace 1.
+key alt+1
+sleep 0.4
+key alt+space
+sleep 0.3
+focus_window delta
+key alt+shift+space
+read -r fwx fwy fww fwh <<EOF
+$(frame_of delta | awk '{print $2, $3, $1, $4}')
+EOF
+[ "$fww" -ge 660 ] && [ "$fww" -le 780 ] || fail "in stacking mode shift+space should resize to about 708 wide (+decoration), got $fww"
+[ "$fwh" -ge 350 ] && [ "$fwh" -le 470 ] || fail "in stacking mode shift+space should resize to about 385 tall (+decoration), got $fwh"
+fcx=$((fwx + fww / 2))
+fcy=$((fwy + fwh / 2))
+[ $((fcx - cx)) -ge -25 ] && [ $((fcx - cx)) -le 25 ] || fail "in stacking mode shift+space should centre horizontally ($fcx vs $cx)"
+[ $((fcy - cy)) -ge -25 ] && [ $((fcy - cy)) -le 25 ] || fail "in stacking mode shift+space should centre vertically ($fcy vs $cy)"
+echo "alt+shift+space resizes and centres the focused window in stacking mode too"
+
 echo
 echo "all tiling checks passed"

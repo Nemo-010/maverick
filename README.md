@@ -181,7 +181,7 @@ The tiling keys follow the i3 configuration they were modelled on.
 | `super+r` | cycle the container layout: splith → tabbed → splitv |
 | `super+shift+r` | the reverse: splitv → splith → tabbed |
 | `super+z` | toggle the split direction (splith ↔ splitv) |
-| `super+shift+space` | float the focused window centred at 708×385; toggle back to tiling |
+| `super+shift+space` | float the focused window centred at 708×385; toggle back to tiling (in stacking mode, where windows are already free, it just resizes and centres the focused window) |
 | `super+alt+space` | toggle floating without changing the size |
 | `super+space` | toggle the workspace between stacking (default) and tiling |
 | `super+x` / `super+shift+x` | show / park the scratchpad window |

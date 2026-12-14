@@ -207,11 +207,13 @@ disabled = []
 # follows: hjkl/arrows focus, shift moves the focused container, ctrl resizes
 # it (15% of its split container when tiled, 100 px when floating), r cycles the
 # container layout (splith -> tabbed -> splitv), shift+r the reverse, z toggles
-# the split direction, shift+space floats a window centred at 708x385, and x
-# handles the scratchpad. super+d stays the launcher, super+Return the terminal,
-# and super+space switches a workspace between stacking and tiling, which is
-# still the default layout. The i3 config's `focus mode_toggle` is available as
-# the `focus:mode` action for a config that wants it on a key.
+# the split direction, shift+space floats a window centred at 708x385 (in
+# stacking mode, where windows are already free-positioned, floating:toggle is a
+# no-op and the window is still resized and centred), and x handles the
+# scratchpad. super+d stays the launcher, super+Return the terminal, and
+# super+space switches a workspace between stacking and tiling, which is still
+# the default layout. The i3 config's `focus mode_toggle` is available as the
+# `focus:mode` action for a config that wants it on a key.
 #
 # Defining any [[keys]] entry replaces the whole default set rather than adding
 # to it, so this block is the complete default table. Delete it entirely to get

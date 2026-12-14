@@ -239,18 +239,40 @@ impl Tiling {
         }
     }
 
+    /// The leaf the tree currently shows: the active child all the way down
+    /// from the root. This is the window a new or moved-in container is placed
+    /// beside when the caller has no focused window to name, and it is what
+    /// i3's `con_descend_focused(workspace)` returns.
+    pub fn active_leaf(&self) -> Option<Window> {
+        let index = self
+            .root
+            .active
+            .min(self.root.children.len().checked_sub(1)?);
+        descend_active(&self.root.children[index].node)
+    }
+
     /// Put a window into the tree.
     ///
     /// `next_to` is the focused window: the new one becomes its sibling,
-    /// directly after it, in whatever container holds the focused window. That
-    /// is why a second window opens beside the first and a third opens beside
-    /// whichever one has focus. With no focused window in the tree the leaf is
-    /// appended to the workspace root.
+    /// directly after it, in whatever container holds it. That is why a second
+    /// window opens beside the first and a third opens beside whichever one has
+    /// focus.
+    ///
+    /// With no usable anchor (a window moved in from another workspace, or a
+    /// window opening while nothing in the tree is focused) the anchor is the
+    /// tree's [active leaf](Self::active_leaf), so the window lands in the
+    /// container that is actually showing - inside a tabbed or stacked wrapper
+    /// as another tab, rather than beside the wrapper at the workspace root.
+    /// Only a tree with no windows at all appends to the root.
     pub fn insert(&mut self, window: Window, next_to: Option<Window>) {
         if self.contains(window) {
             return;
         }
-        if let Some(anchor) = next_to.filter(|anchor| self.contains(*anchor))
+        let anchor = next_to
+            .filter(|anchor| self.contains(*anchor))
+            .or_else(|| self.active_leaf())
+            .filter(|anchor| *anchor != window);
+        if let Some(anchor) = anchor
             && let Some(path) = self.path_to(anchor)
         {
             let parent_path = &path[..path.len() - 1];
@@ -267,9 +289,11 @@ impl Tiling {
         fix_weights(&mut self.root);
     }
 
-    /// Forget a window. Containers left empty are removed; single-child
-    /// containers stay, because that is what makes a split persist after one of
-    /// its two windows closes.
+    /// Forget a window. Containers left empty are removed, and a redundant pair
+    /// of single-child splits with opposite axes is flattened the way i3's
+    /// `tree_flatten` does; a single-child container that is not redundant
+    /// stays, because that is what makes a split persist after one of its two
+    /// windows closes.
     pub fn remove(&mut self, window: Window) -> bool {
         let Some(path) = self.path_to(window) else {
             return false;
@@ -965,7 +989,60 @@ fn prune_container(container: &mut Container) {
         }
     }
     container.children = kept;
+    flatten(container);
     fix_weights(container);
+}
+
+/// Collapse a redundant pair of single-child split containers, i3's
+/// `tree_flatten`.
+///
+/// A child container that holds exactly one child, where both are splits of
+/// opposite axes and the inner one runs the same way as this container, adds a
+/// level without changing what is shown: `H [ A, V [ H [ B, C ] ] ]` is
+/// `H [ A, B, C ]`. Closing a window or moving one out can leave such a pair
+/// behind; splicing the inner children up removes it. Tabbed and stacked
+/// containers are never unfolded this way: they are a visible layout of their
+/// own, not a wrapper around another orientation.
+fn flatten(container: &mut Container) {
+    let parent_axis = container.layout.axis();
+    let mut flattened = Vec::with_capacity(container.children.len());
+    let mut active_position: Option<usize> = None;
+    let active = container.active;
+    for (index, child) in std::mem::take(&mut container.children)
+        .into_iter()
+        .enumerate()
+    {
+        let inner_children = match &child.node {
+            Node::Container(con) if con.layout.is_split() && con.children.len() == 1 => {
+                match &con.children[0].node {
+                    Node::Container(inner)
+                        if inner.layout.is_split()
+                            && con.layout.axis() != inner.layout.axis()
+                            && inner.layout.axis() == parent_axis =>
+                    {
+                        Some(inner.children.clone())
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(children) = inner_children {
+            if index == active {
+                active_position = Some(flattened.len());
+            }
+            flattened.extend(children);
+        } else {
+            if index == active {
+                active_position = Some(flattened.len());
+            }
+            flattened.push(child);
+        }
+    }
+    container.children = flattened;
+    container.active = active_position
+        .unwrap_or(active)
+        .min(container.children.len().saturating_sub(1));
 }
 
 /// Split `total` pixels between children by weight with `gap` between each
@@ -1421,6 +1498,99 @@ mod tests {
             panic!("expected a container");
         };
         assert_eq!(tabs.layout, LayoutKind::Tabbed);
+    }
+
+    #[test]
+    fn inserting_with_no_anchor_joins_a_wrapped_root_container() {
+        // The review's case: `layout tabbed` on a workspace wraps its children
+        // in a tabbed container under the root. A window moved to the workspace
+        // (or opened with nothing focused) has no anchor; appending it to the
+        // root would put it beside the tab container instead of in it. The
+        // fallback anchor is the tree's active leaf, which lives inside the
+        // wrapper, so the window becomes another tab.
+        let mut tiling = two_side_by_side();
+        tiling.focus(1);
+        assert!(tiling.set_layout(1, LayoutKind::Tabbed));
+        assert_eq!(tiling.root.children.len(), 1, "root holds the wrapper");
+
+        tiling.insert(3, None);
+        let arranged = tiling.arrange(rect(0, 0, 1000, 600), 0, 24);
+        assert_eq!(arranged.strips.len(), 1);
+        assert_eq!(
+            arranged.strips[0].targets,
+            vec![1, 3, 2],
+            "3 is a tab in the same container, not beside it"
+        );
+        // 3 follows the active tab (1) and becomes the visible one.
+        assert_eq!(arranged.visible, vec![3]);
+        assert!(placed_or_visible(&arranged, 3));
+        assert!(!placed_or_visible(&arranged, 1));
+        // No new sibling was added at the workspace root.
+        let Node::Container(tabs) = &tiling.root.children[0].node else {
+            panic!("expected the tabbed wrapper");
+        };
+        assert_eq!(tabs.children.len(), 3);
+    }
+
+    #[test]
+    fn inserting_with_no_anchor_into_a_stacked_root_wrapper_joins_it() {
+        let mut tiling = two_side_by_side();
+        tiling.focus(2);
+        assert!(tiling.set_layout(2, LayoutKind::Stacked));
+        tiling.insert(3, None);
+        let arranged = tiling.arrange(rect(0, 0, 1000, 600), 0, 20);
+        assert_eq!(arranged.strips.len(), 1);
+        assert_eq!(arranged.strips[0].layout, LayoutKind::Stacked);
+        assert_eq!(arranged.strips[0].targets, vec![1, 2, 3]);
+        assert_eq!(arranged.strips[0].rect.height, 60, "three title rows");
+    }
+
+    #[test]
+    fn closing_a_window_collapses_a_redundant_split_wrapper() {
+        // H [ 1, V [ H [ 2, 4 ], 3 ] ] is i3's tree_flatten example. When 3
+        // closes, V holds only H[2,4]; V is a vertical wrapper around a
+        // horizontal container inside a horizontal parent, so it adds a level
+        // and nothing else, and flattening removes it: H [ 1, 2, 4 ].
+        let mut tiling = Tiling::new();
+        tiling.insert(1, None);
+        tiling.insert(2, Some(1));
+        tiling.split_toggle(2);
+        tiling.insert(3, Some(2));
+        tiling.split_toggle(2);
+        tiling.insert(4, Some(2));
+        assert_eq!(tiling.leaves(), vec![1, 2, 4, 3]);
+        assert!(tiling.remove(3));
+        assert_eq!(tiling.leaves(), vec![1, 2, 4]);
+        assert_eq!(tiling.root.children.len(), 3, "the wrapper is gone");
+        assert!(matches!(tiling.root.children[0].node, Node::Leaf(1)));
+        // All three now share one horizontal row.
+        let arranged = tiling.arrange(rect(0, 0, 1200, 600), 0, 24);
+        let (one, two, four) = (
+            placement(&arranged, 1),
+            placement(&arranged, 2),
+            placement(&arranged, 4),
+        );
+        assert_eq!(one.y, two.y);
+        assert_eq!(two.y, four.y);
+        assert!(one.x < two.x && two.x < four.x);
+    }
+
+    #[test]
+    fn flattening_leaves_a_tabbed_container_alone() {
+        // A tabbed container is a visible layout, not a wrapper: it is never
+        // unfolded even when it holds a single child.
+        let mut tiling = two_side_by_side();
+        tiling.focus(1);
+        tiling.set_layout(1, LayoutKind::Tabbed);
+        // Remove one tab so the tabbed container has a single child, then make
+        // an unrelated change that runs prune.
+        assert!(tiling.remove(2));
+        assert_eq!(tiling.root.children.len(), 1);
+        let Node::Container(tabs) = &tiling.root.children[0].node else {
+            panic!("the wrapper should stay");
+        };
+        assert_eq!(tabs.layout, LayoutKind::Tabbed);
+        assert_eq!(tabs.children.len(), 1);
     }
 
     #[test]
