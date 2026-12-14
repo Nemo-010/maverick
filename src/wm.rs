@@ -4484,8 +4484,16 @@ impl Wm {
     /// Whether the focused window can take a free geometry right now: it is a
     /// floating window on a tiled workspace, or the workspace is in stacking
     /// mode, where every window is free-positioned.
+    ///
+    /// A fullscreen or maximised window is left alone, the same guard
+    /// `move_focused` and `resize_focused` apply: the layout owns its geometry
+    /// until the state is toggled off, and setting a client size underneath it
+    /// would only change the size it restores to.
     fn can_position_freely(&self, index: usize) -> bool {
         let client = &self.clients[index];
+        if client.fullscreen || client.maximized_horz || client.maximized_vert {
+            return false;
+        }
         is_floating(client) || self.workspaces[client.workspace].mode == LayoutMode::Stacking
     }
 

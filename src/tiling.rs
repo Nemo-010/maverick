@@ -1000,9 +1000,10 @@ fn prune_container(container: &mut Container) {
 /// opposite axes and the inner one runs the same way as this container, adds a
 /// level without changing what is shown: `H [ A, V [ H [ B, C ] ] ]` is
 /// `H [ A, B, C ]`. Closing a window or moving one out can leave such a pair
-/// behind; splicing the inner children up removes it. Tabbed and stacked
-/// containers are never unfolded this way: they are a visible layout of their
-/// own, not a wrapper around another orientation.
+/// behind; splicing the inner children up removes it. A tabbed or stacked
+/// container is never itself unfolded: the wrapper and its single child must
+/// both be splits, so a tabbed/stacked node is a visible layout of its own, not
+/// a wrapper around another orientation.
 fn flatten(container: &mut Container) {
     let parent_axis = container.layout.axis();
     let mut flattened = Vec::with_capacity(container.children.len());
@@ -1012,7 +1013,8 @@ fn flatten(container: &mut Container) {
         .into_iter()
         .enumerate()
     {
-        let inner_children = match &child.node {
+        // `(children, active)` of a redundant wrapper, when this child is one.
+        let flattened_wrapper = match &child.node {
             Node::Container(con) if con.layout.is_split() && con.children.len() == 1 => {
                 match &con.children[0].node {
                     Node::Container(inner)
@@ -1020,16 +1022,20 @@ fn flatten(container: &mut Container) {
                             && con.layout.axis() != inner.layout.axis()
                             && inner.layout.axis() == parent_axis =>
                     {
-                        Some(inner.children.clone())
+                        Some((inner.children.clone(), inner.active))
                     }
                     _ => None,
                 }
             }
             _ => None,
         };
-        if let Some(children) = inner_children {
+        if let Some((children, inner_active)) = flattened_wrapper {
             if index == active {
-                active_position = Some(flattened.len());
+                // The active path went through the wrapper: keep pointing at
+                // the same leaf by offsetting into the spliced children by the
+                // inner container's active index, not at the first of them.
+                let offset = inner_active.min(children.len().saturating_sub(1));
+                active_position = Some(flattened.len() + offset);
             }
             flattened.extend(children);
         } else {
@@ -1573,6 +1579,35 @@ mod tests {
         assert_eq!(one.y, two.y);
         assert_eq!(two.y, four.y);
         assert!(one.x < two.x && two.x < four.x);
+    }
+
+    #[test]
+    fn flattening_keeps_the_active_leaf_through_the_spliced_wrapper() {
+        // H [ 1, V [ H [ 2, 4 ], 3 ] ] with 4 focused: the active path runs
+        // through the vertical wrapper and into the second child of the inner
+        // horizontal container. Removing 3 flattens the wrapper; the active
+        // index must land on 4, not on the first spliced child (2).
+        let mut tiling = Tiling::new();
+        tiling.insert(1, None);
+        tiling.insert(2, Some(1));
+        tiling.split_toggle(2);
+        tiling.insert(3, Some(2));
+        tiling.split_toggle(2);
+        tiling.insert(4, Some(2));
+        tiling.focus(4);
+        assert_eq!(tiling.active_leaf(), Some(4));
+        assert_eq!(tiling.leaves(), vec![1, 2, 4, 3]);
+
+        assert!(tiling.remove(3));
+        assert_eq!(tiling.leaves(), vec![1, 2, 4]);
+        assert_eq!(tiling.root.children.len(), 3, "the wrapper is gone");
+        assert_eq!(
+            tiling.active_leaf(),
+            Some(4),
+            "the active leaf follows the spliced container's active child"
+        );
+        // Focus direction from the root container agrees: left of 4 is 2.
+        assert_eq!(tiling.focus_dir(Some(4), Direction::Left), Some(2));
     }
 
     #[test]
