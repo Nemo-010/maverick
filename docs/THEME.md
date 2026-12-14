@@ -197,6 +197,7 @@ used, exactly like `[bar] height` and `[decorations] title_height`.
 | `metrics.placeholder` | initial letter scale |
 | `metrics.thumbnail` | window preview size, title row, padding, font |
 | `metrics.panel` | the volume and network panels: width, header, row, separator and section-heading heights, heading font and gap, fonts, value column, label share, minimum track, icon size and gap, slider track height and knob radius, row inset, slider opacities, and `max_volume` (the slider's ceiling, 100 = unity gain) |
+| `metrics.tab` | the title strip above a tabbed or stacked container: row height, font size and padding. It uses the `title` paint and the palette (accent for the active tab's underline, hover paint for the highlight) |
 
 `[bar] font`, `font_size`, `height` and `margin` and the `[decorations]` sizes
 are configuration rather than theme, because they describe the layout the user

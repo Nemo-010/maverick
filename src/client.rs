@@ -180,7 +180,16 @@ pub struct Client {
     pub fullscreen: bool,
     pub maximized_vert: bool,
     pub maximized_horz: bool,
+    /// Hidden because it is minimised or on another workspace.
     pub hidden: bool,
+    /// True when the window floats instead of taking a slot in the tiling
+    /// tree: dialogs and transients start here, and `floating toggle` moves a
+    /// normal window in and out of the tree.
+    pub floating: bool,
+    /// Hidden because it is an inactive child of a tabbed or stacked
+    /// container. Kept apart from `hidden` so switching workspaces and
+    /// minimising do not forget which tab was showing.
+    pub tab_hidden: bool,
     /// Stacking hints a client can set through `_NET_WM_STATE`. Read by the
     /// stacking pass once layer assignment lands.
     #[allow(dead_code)]
@@ -313,6 +322,8 @@ impl Client {
             maximized_vert: false,
             maximized_horz: false,
             hidden: false,
+            floating: false,
+            tab_hidden: false,
             sticky: false,
             above: kind.is_above(),
             below: kind.is_below(),
@@ -331,9 +342,18 @@ impl Client {
         self.frame.unwrap_or(self.window)
     }
 
-    /// Whether this window takes part in tiling.
+    /// Whether this window can take a slot in a tiling tree at all: an
+    /// ordinary toplevel with no transient parent. A dialog or a toolbar is
+    /// floated instead.
+    pub fn can_tile(&self) -> bool {
+        self.kind.is_tileable() && self.transient_for.is_none()
+    }
+
+    /// Whether this window is currently tiled: it can tile, is not floating
+    /// and is not fullscreen (a fullscreen window keeps its slot in the tree
+    /// but is placed over the whole output).
     pub fn tiles(&self) -> bool {
-        self.kind.is_tileable() && self.transient_for.is_none() && !self.fullscreen
+        self.can_tile() && !self.fullscreen && !self.floating
     }
 }
 

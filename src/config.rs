@@ -43,16 +43,15 @@ pub struct SessionBackground {
 pub struct General {
     /// Number of workspaces. Each one remembers its own layout mode.
     pub workspaces: u8,
-    /// Layout a new workspace starts in.
+    /// Layout a new workspace starts in. Stacking stays the default: windows
+    /// keep the geometry the application or the user gave them until the
+    /// workspace is switched to tiling.
     pub default_layout: LayoutMode,
     /// Focus follows the pointer without a click. Off by default: a window
     /// changes focus and stacking only when it is clicked, as most desktops do.
     pub focus_follows_mouse: bool,
     /// Raise a window when it takes focus.
     pub raise_on_focus: bool,
-    /// Gap between tiled windows and between a window and the work area.
-    pub inner_gap: u16,
-    pub outer_gap: u16,
     /// `super` modifiers that the WM eats while a binding is active.
     pub mod_key: ModKey,
 }
@@ -64,8 +63,6 @@ impl Default for General {
             default_layout: LayoutMode::Stacking,
             focus_follows_mouse: false,
             raise_on_focus: true,
-            inner_gap: 6,
-            outer_gap: 6,
             mod_key: ModKey::Super,
         }
     }
@@ -92,34 +89,67 @@ pub struct Layouts {
     pub stacking: Stacking,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// Which axis a new workspace splits along, i3's `default_orientation`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DefaultOrientation {
+    /// Horizontal on a wide output, vertical on a tall one.
+    Auto,
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Tiling {
-    /// Share of the work area the master column takes.
-    pub master_ratio: f32,
-    /// Windows in the master column before the rest go to the stack.
-    pub master_count: u8,
-    /// New windows go to the master column instead of the stack.
-    pub insert_at_master: bool,
+    /// Which way the workspace root splits its children: new windows open to
+    /// the right (horizontal) or below (vertical) the focused one.
+    pub default_orientation: DefaultOrientation,
+    /// Gap between adjacent tiled windows and between them and the outer edge:
+    /// i3's `gaps inner`. The inner gap also sits at the outer edge.
+    pub inner_gap: u16,
+    /// Extra gap along the work-area edge, added to `inner_gap`: i3's
+    /// `gaps outer`.
+    pub outer_gap: u16,
 }
 
 impl Default for Tiling {
     fn default() -> Self {
         Self {
-            master_ratio: 0.6,
-            master_count: 1,
-            insert_at_master: false,
+            default_orientation: DefaultOrientation::Auto,
+            // The defaults match the reference i3 setup this tiling follows:
+            // `gaps inner 12`, `gaps outer 0`.
+            inner_gap: 12,
+            outer_gap: 0,
         }
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Stacking {
-    /// Cascade step for windows that do not place themselves.
+    /// Cascade step for windows that do not place themselves. Zero is treated
+    /// as one pixel.
     pub cascade_step: i16,
     /// Keep new windows inside the work area.
     pub clamp_to_work_area: bool,
+    /// Space kept between a free window and the work-area edge, and the spacing
+    /// used when a window has no position of its own. Not shared with tiling:
+    /// switching the workspace mode keeps each mode's own numbers.
+    pub margin: u16,
+}
+
+impl Default for Stacking {
+    fn default() -> Self {
+        // These are the numbers stacking has always run with when the config
+        // says nothing: no clamping, a one-pixel cascade step, and the 6px
+        // margin the old `general.outer_gap` gave free placement.
+        Self {
+            cascade_step: 0,
+            clamp_to_work_area: false,
+            margin: 6,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -542,47 +572,122 @@ fn set_pinned(document: &mut toml_edit::DocumentMut, pinned: &[String]) {
 }
 
 /// The default key bindings, used when the config file does not define `keys`.
+///
+/// Modelled on the i3 configuration this tiling follows: hjkl and the arrows
+/// move focus, shift moves the focused container, ctrl resizes it, `r` and
+/// `shift+r` cycle the container layout, `z` toggles the split direction,
+/// `shift+space` floats a window (centred at a usable size), `x` handles the
+/// scratchpad, and the number row switches workspaces or moves the focused
+/// window to one.
+///
+/// A few maverick keys stay on maverick's own bindings rather than the i3
+/// config's: `super+d` opens the launcher (the i3 config puts `focus right` on
+/// it as part of a wasd scheme, which would cost maverick its launcher),
+/// `super+Return` starts a terminal, and `super+space` still switches a
+/// workspace between stacking and tiling (the default stays stacking).
 pub fn default_keys(mod_key: ModKey) -> Vec<KeyBinding> {
     let m = match mod_key {
         ModKey::Super => "super",
         ModKey::Alt => "alt",
     };
+    // The secondary modifier for the few bindings that need a second modifier
+    // (reload, lock screen, uncentred float toggle): the other of the two, so
+    // `general.mod_key = "alt"` never builds `alt+alt+r`.
+    let secondary = match mod_key {
+        ModKey::Super => "alt",
+        ModKey::Alt => "super",
+    };
 
-    let bindings = [
-        ("Return", "spawn:foot"),
-        ("d", "launcher"),
-        ("q", "close"),
-        ("l", "spawn:maverick-lockscreen"),
-        ("Space", "layout:toggle"),
-        ("1", "workspace:1"),
-        ("2", "workspace:2"),
-        ("3", "workspace:3"),
-        ("4", "workspace:4"),
-        ("h", "focus:left"),
+    let mut bindings: Vec<(String, String)> = Vec::new();
+    let mut push = |keys: &str, action: &str| {
+        bindings.push((format!("{m}+{keys}"), action.to_string()));
+    };
+
+    // Launching and the session.
+    push("Return", "spawn:foot");
+    push("d", "launcher");
+    push("q", "close");
+    push(&format!("{secondary}+l"), "spawn:maverick-lockscreen");
+    push(&format!("{secondary}+r"), "reload");
+
+    // Focus: arrows and hjkl, as both the i3 default and that config use them.
+    for (key, action) in [
         ("Left", "focus:left"),
         ("Right", "focus:right"),
-        ("j", "focus:down"),
-        ("Down", "focus:down"),
-        ("k", "focus:up"),
         ("Up", "focus:up"),
-        ("shift+h", "move:left"),
-        ("shift+l", "move:right"),
-        ("shift+j", "move:down"),
-        ("shift+k", "move:up"),
-        ("ctrl+h", "resize:left"),
-        ("ctrl+l", "resize:right"),
-        ("ctrl+j", "resize:down"),
-        ("ctrl+k", "resize:up"),
-        ("f", "fullscreen:toggle"),
-        ("r", "reload"),
-    ];
+        ("Down", "focus:down"),
+        ("h", "focus:left"),
+        ("l", "focus:right"),
+        ("k", "focus:up"),
+        ("j", "focus:down"),
+    ] {
+        push(key, action);
+    }
+
+    // Move the focused container. In tiling it moves within the tree; a
+    // floating window moves by the same amount as the i3 config's bindings.
+    for (key, action) in [
+        ("shift+Left", "move:left 360"),
+        ("shift+Right", "move:right 360"),
+        ("shift+Up", "move:up 245"),
+        ("shift+Down", "move:down 245"),
+        ("shift+h", "move:left 360"),
+        ("shift+l", "move:right 360"),
+        ("shift+k", "move:up 245"),
+        ("shift+j", "move:down 245"),
+    ] {
+        push(key, action);
+    }
+
+    // Resize: `100 px or 15 ppt` in i3's language - a floating window changes
+    // by pixels, a tiled one by 15 percentage points of its split container.
+    for (key, action) in [
+        ("ctrl+Left", "resize:shrink-width"),
+        ("ctrl+Right", "resize:grow-width"),
+        ("ctrl+Up", "resize:grow-height"),
+        ("ctrl+Down", "resize:shrink-height"),
+        ("ctrl+h", "resize:shrink-width"),
+        ("ctrl+l", "resize:grow-width"),
+        ("ctrl+k", "resize:grow-height"),
+        ("ctrl+j", "resize:shrink-height"),
+    ] {
+        push(key, action);
+    }
+
+    // Container layout, split direction, fullscreen and floating.
+    push("r", "layout:cycle");
+    push("shift+r", "layout:reverse");
+    push("z", "split:toggle");
+    push("shift+f", "fullscreen:toggle");
+    push("f", "fullscreen:toggle");
+    push(
+        "shift+space",
+        "floating:toggle, resize:set 708 385, move:center",
+    );
+    push(&format!("{secondary}+space"), "floating:toggle");
+    // `super+space` keeps its old job of switching a workspace between
+    // stacking and tiling; the i3 config's `focus mode_toggle` is available as
+    // `focus:mode` for a config that wants it on a key.
+    push("space", "layout:toggle");
+
+    // Scratchpad: park a window out of sight and bring it back floating.
+    push("shift+x", "scratchpad:move");
+    push("x", "scratchpad:show");
+
+    // Workspaces: switch with the number row, move the focused window with it.
+    for index in 1..=9 {
+        push(&index.to_string(), &format!("workspace:{index}"));
+        push(
+            &format!("shift+{index}"),
+            &format!("move:workspace:{index}"),
+        );
+    }
+    push("0", "workspace:10");
+    push("shift+0", "move:workspace:10");
 
     bindings
-        .iter()
-        .map(|(keys, action)| KeyBinding {
-            keys: format!("{m}+{keys}"),
-            action: (*action).to_string(),
-        })
+        .into_iter()
+        .map(|(keys, action)| KeyBinding { keys, action })
         .collect()
 }
 
@@ -605,6 +710,44 @@ mod tests {
     /// module has to be listed or the dock exists in the config and nowhere on
     /// screen. The clock is pushed right by being after the last spacer, so
     /// its place in the list is part of the layout rather than a preference.
+    /// The shipped example config must document the defaults, not some older
+    /// version of them: a user copying it should get what an empty file gives.
+    #[test]
+    fn the_example_config_is_the_default_configuration() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/config.toml");
+        let text = std::fs::read_to_string(&path).expect("read examples/config.toml");
+        let config: Config = toml::from_str(&text).expect("examples/config.toml must parse");
+        let defaults = Config::default();
+
+        assert_eq!(
+            config.general.default_layout,
+            defaults.general.default_layout
+        );
+        assert_eq!(config.general.workspaces, defaults.general.workspaces);
+        assert_eq!(config.layouts.tiling, defaults.layouts.tiling);
+        assert_eq!(config.layouts.stacking, defaults.layouts.stacking);
+        assert_eq!(config.bar.modules, defaults.bar.modules);
+        assert_eq!(config.dock.position, defaults.dock.position);
+        assert_eq!(
+            config.decorations.title_height,
+            defaults.decorations.title_height
+        );
+
+        let actual: Vec<(String, String)> = config
+            .keys
+            .iter()
+            .map(|binding| (binding.keys.clone(), binding.action.clone()))
+            .collect();
+        let expected: Vec<(String, String)> = default_keys(ModKey::Super)
+            .iter()
+            .map(|binding| (binding.keys.clone(), binding.action.clone()))
+            .collect();
+        assert_eq!(
+            actual, expected,
+            "the example key table is the default table"
+        );
+    }
+
     #[test]
     fn the_default_bar_shows_the_default_dock_and_ends_with_the_clock() {
         let bar = Bar::default();
@@ -739,7 +882,7 @@ mod tests {
     }
 
     #[test]
-    fn the_default_lock_binding_does_not_collide_with_focus_right() {
+    fn the_default_bindings_follow_the_i3_tiling_scheme() {
         let bindings = default_keys(ModKey::Super);
         let action = |keys: &str| {
             bindings
@@ -748,10 +891,41 @@ mod tests {
                 .map(|binding| binding.action.as_str())
         };
 
-        assert_eq!(action("super+l"), Some("spawn:maverick-lockscreen"));
+        // `super+l` is focus right now, as in the i3 config's hjkl row; the
+        // lock screen moved so the two do not collide.
+        assert_eq!(action("super+l"), Some("focus:right"));
         assert_eq!(action("super+Right"), Some("focus:right"));
-        assert_eq!(action("super+shift+l"), Some("move:right"));
-        assert_eq!(action("super+ctrl+l"), Some("resize:right"));
+        assert_eq!(action("super+alt+l"), Some("spawn:maverick-lockscreen"));
+        assert_eq!(action("super+alt+r"), Some("reload"));
+        assert_eq!(action("super+d"), Some("launcher"));
+
+        // Moving and resizing the focused container.
+        assert_eq!(action("super+shift+l"), Some("move:right 360"));
+        assert_eq!(action("super+shift+k"), Some("move:up 245"));
+        assert_eq!(action("super+ctrl+l"), Some("resize:grow-width"));
+        assert_eq!(action("super+ctrl+k"), Some("resize:grow-height"));
+        assert_eq!(action("super+ctrl+j"), Some("resize:shrink-height"));
+
+        // Layout cycling, split, fullscreen and floating.
+        assert_eq!(action("super+r"), Some("layout:cycle"));
+        assert_eq!(action("super+shift+r"), Some("layout:reverse"));
+        assert_eq!(action("super+z"), Some("split:toggle"));
+        assert_eq!(action("super+shift+f"), Some("fullscreen:toggle"));
+        assert_eq!(
+            action("super+shift+space"),
+            Some("floating:toggle, resize:set 708 385, move:center")
+        );
+        assert_eq!(action("super+alt+space"), Some("floating:toggle"));
+        // Stacking stays the default, so its toggle keeps its old key.
+        assert_eq!(action("super+space"), Some("layout:toggle"));
+
+        // Scratchpad and workspaces.
+        assert_eq!(action("super+shift+x"), Some("scratchpad:move"));
+        assert_eq!(action("super+x"), Some("scratchpad:show"));
+        assert_eq!(action("super+1"), Some("workspace:1"));
+        assert_eq!(action("super+0"), Some("workspace:10"));
+        assert_eq!(action("super+shift+1"), Some("move:workspace:1"));
+        assert_eq!(action("super+shift+0"), Some("move:workspace:10"));
 
         let mut keys: Vec<&str> = bindings
             .iter()
@@ -761,6 +935,94 @@ mod tests {
         let unique = keys.len();
         keys.dedup();
         assert_eq!(keys.len(), unique, "default bindings must not repeat a key");
+
+        // With alt as the main modifier the secondary modifier flips to super,
+        // so no binding becomes `alt+alt+...`.
+        let alt = default_keys(ModKey::Alt);
+        let actions: Vec<&str> = alt.iter().map(|binding| binding.action.as_str()).collect();
+        assert!(
+            alt.iter()
+                .any(|b| b.keys == "alt+r" && b.action == "layout:cycle")
+        );
+        assert!(
+            alt.iter()
+                .any(|b| b.keys == "alt+super+r" && b.action == "reload")
+        );
+        assert!(alt.iter().any(|b| b.keys == "alt+super+l"));
+        assert!(alt.iter().any(|b| b.keys == "alt+super+space"));
+        assert!(alt.iter().all(|binding| !binding.keys.contains("alt+alt")));
+        assert!(actions.contains(&"layout:cycle"));
+    }
+
+    #[test]
+    fn stacking_stays_the_default_and_tiling_is_opted_into() {
+        let config = Config::default();
+        // The default layout and its behaviour are unchanged: stacking keeps
+        // the geometry the client was given, 4 workspaces.
+        assert_eq!(config.general.default_layout, LayoutMode::Stacking);
+        assert_eq!(config.general.workspaces, 4);
+        // Stacking's own numbers, as they were before the tiling rework: no
+        // clamping, a one-pixel cascade step, and the 6px placement margin.
+        assert_eq!(config.layouts.stacking.cascade_step, 0);
+        assert!(!config.layouts.stacking.clamp_to_work_area);
+        assert_eq!(config.layouts.stacking.margin, 6);
+        // Tiling's own numbers follow the i3 setup. Nothing turns tiling on by
+        // itself; `super+space` (`layout:toggle`) does.
+        assert_eq!(
+            config.layouts.tiling.default_orientation,
+            DefaultOrientation::Auto
+        );
+        assert_eq!(config.layouts.tiling.inner_gap, 12);
+        assert_eq!(config.layouts.tiling.outer_gap, 0);
+        let bindings = default_keys(ModKey::Super);
+        assert!(
+            bindings
+                .iter()
+                .any(|binding| binding.action == "layout:toggle")
+        );
+    }
+
+    #[test]
+    fn tiling_and_stacking_are_configured_separately() {
+        let config: Config = toml::from_str(
+            r#"
+[layouts.tiling]
+inner_gap = 20
+outer_gap = 10
+default_orientation = "vertical"
+
+[layouts.stacking]
+cascade_step = 40
+clamp_to_work_area = true
+margin = 3
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.layouts.tiling.inner_gap, 20);
+        assert_eq!(config.layouts.tiling.outer_gap, 10);
+        assert_eq!(
+            config.layouts.tiling.default_orientation,
+            DefaultOrientation::Vertical
+        );
+        assert_eq!(config.layouts.stacking.cascade_step, 40);
+        assert!(config.layouts.stacking.clamp_to_work_area);
+        assert_eq!(config.layouts.stacking.margin, 3);
+
+        // Setting one mode's options leaves the other mode at its defaults.
+        let config: Config = toml::from_str("[layouts.tiling]\ninner_gap = 20\n").unwrap();
+        assert_eq!(config.layouts.tiling.outer_gap, 0);
+        assert_eq!(config.layouts.stacking.margin, 6);
+        assert!(!config.layouts.stacking.clamp_to_work_area);
+
+        // And a stacking option does not reach into the tiling gaps.
+        let config: Config = toml::from_str("[layouts.stacking]\nmargin = 3\n").unwrap();
+        assert_eq!(config.layouts.tiling.inner_gap, 12);
+        assert_eq!(config.layouts.tiling.outer_gap, 0);
+
+        // The old shared keys are gone, so a config still setting them is told
+        // so instead of silently ignoring them.
+        assert!(toml::from_str::<Config>("[general]\ninner_gap = 6\n").is_err());
+        assert!(toml::from_str::<Config>("[general]\nouter_gap = 6\n").is_err());
     }
 
     #[test]

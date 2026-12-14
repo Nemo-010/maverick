@@ -171,6 +171,41 @@ It skips the wired half on a machine with no wired interface. Run it after
 touching the bar's hit testing, the button routing, `ClickAction`, or the module
 clicks.
 
+## 3c. Tiling test
+
+```sh
+cargo build --release
+./tests/tiling.sh ./target/release/maverick
+```
+
+This runs the real binary under Xvfb with the workspace starting in tiling mode
+(stacking stays the shipped default), mod set to alt and the scale pinned to 1.0
+for stable geometry; the i3-like tiling gaps (inner 12 / outer 0) are the
+shipped `[layouts.tiling]` defaults. It opens four terminals and drives the
+keyboard and pointer. It asserts, against the actual frame rectangles:
+
+- New windows tile left to right inside the work area, 12px from the edge and
+  at least 12px apart (xterm's size increments add a few pixels of slack).
+- `alt+arrows` move focus in tree order; `alt+shift+Right` swaps the focused
+  container with its neighbour.
+- `alt+z` and a new window place it below the focused one, not beside it.
+- `alt+r` cycles the workspace container splith → tabbed → splitv → splith:
+  tabbed has exactly one mapped window and a `maverick tabbar` strip, keyboard
+  focus and a click on the strip switch the visible tab, the strip disappears
+  outside tabbed layout.
+- `alt+shift+space` floats and centres the focused window around 708×385 while
+  the others stay tiled; `alt+super+space` (`floating:toggle` with super as the
+  secondary modifier) tiles it again.
+- `alt+shift+2` moves the window to workspace 2 where `alt+2` shows it and
+  `alt+1` hides it again.
+- `alt+shift+x` parks a window on the scratchpad, `alt+x` shows it floating and
+  centred, and a second `alt+x` hides it.
+- `alt+space` (`layout:toggle`, the key that leaves the default stacking mode)
+  toggles out of tiling and back to the same layout.
+
+Row and frame positions are read back from X rather than hard-coded, so a
+metrics or decoration change does not invalidate the test.
+
 ## 4. Manual visual and interaction pass
 
 Start a disposable session:

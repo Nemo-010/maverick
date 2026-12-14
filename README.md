@@ -94,9 +94,17 @@ worth knowing:
 ```toml
 [general]
 workspaces = 4
-default_layout = "stacking"   # or "tiling"
-inner_gap = 6
-outer_gap = 6
+default_layout = "stacking"   # or "tiling"; super+space toggles a workspace
+
+[layouts.tiling]               # tiling's own settings
+default_orientation = "auto"  # horizontal, vertical or auto
+inner_gap = 12                # gaps inner: between windows and at the edge
+outer_gap = 0                 # gaps outer: added to inner_gap
+
+[layouts.stacking]             # stacking's own settings
+cascade_step = 0              # 0 behaves as 1px
+clamp_to_work_area = false
+margin = 6                    # clear space around free windows
 
 [bar]
 position = "top"              # top, bottom, left or right
@@ -156,20 +164,29 @@ doing nothing.
 
 ### Default keys
 
+The tiling keys follow the i3 configuration they were modelled on.
+
 | keys | action |
 |---|---|
 | `super+Return` | spawn `foot` |
 | `super+d` | launcher |
 | `super+q` | close focused window |
-| `super+l` | lock the screen |
-| `super+space` | toggle stacking / tiling |
-| `super+1` … `super+4` | workspace |
-| `super+h/j/k` or arrow keys | focus the window in that direction |
-| `super+shift+h/j/k/l` | move the focused window in that direction |
-| `super+ctrl+h/j/k/l` | resize the focused window |
+| `super+alt+l` | lock the screen |
+| `super+alt+r` | reload config |
+| `super+h/j/k/l` or arrow keys | focus the window in that direction (tree order, as i3 walks it) |
+| `super+shift+h/j/k/l` or arrows | move the focused container within the split tree; a floating window moves by pixels |
+| `super+ctrl+h/j/k/l` or arrows | resize the focused container (15% of its split when tiled; 100 px when floating) |
+| `super+1` … `super+0` | workspace 1 … 10 (up to `[general] workspaces`, default 4) |
+| `super+shift+1` … `super+0` | move the focused window to workspace 1 … 10 |
+| `super+r` | cycle the container layout: splith → tabbed → splitv |
+| `super+shift+r` | the reverse: splitv → splith → tabbed |
+| `super+z` | toggle the split direction (splith ↔ splitv) |
+| `super+shift+space` | float the focused window centred at 708×385; toggle back to tiling |
+| `super+alt+space` | toggle floating without changing the size |
+| `super+space` | toggle the workspace between stacking (default) and tiling |
+| `super+x` / `super+shift+x` | show / park the scratchpad window |
+| `super+shift+f` or `super+f` | fullscreen; covers the bar and dock until toggled off |
 | `super` + right-drag | resize the window under the pointer from its nearest corner |
-| `super+f` | fullscreen; covers the bar and dock until toggled off |
-| `super+r` | reload config |
 
 `super` is `general.mod_key`, so the whole table moves to another modifier with
 one config line.
@@ -298,7 +315,7 @@ file in Xephyr. Without a wallpaper source both keep the theme/menu background.
 
 | | |
 |---|---|
-| stacking and tiling | per workspace, `super+space` toggles |
+| tiling | i3-style split tree per workspace: new windows open beside the focused one, splith/splitv/tabbed/stacked containers, focus/move/resize keys, floating toggle, scratchpad, move-to-workspace; `super+space` toggles a workspace between stacking (the default) and tiling |
 | edge bar | top, bottom, left or right, one per output at that output's own scale; the clock opens a month calendar |
 | wallpaper | per output and per workspace, with image, gradient or solid colour; separate login/lock overrides |
 | lock screen | PAM-authenticated X11 lock with the same theme and wallpaper |

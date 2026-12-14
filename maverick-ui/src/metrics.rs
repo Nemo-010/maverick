@@ -270,6 +270,22 @@ metrics_group! {
 }
 
 metrics_group! {
+    /// The title strip a tabbed or stacked container draws above its window.
+    ///
+    /// The strip is its own thin surface between split containers: one row
+    /// for `tabbed`, one row per child for `stacked`. It follows the title
+    /// paint and the palette like a window title bar does.
+    Tab, TabPatch, "Overrides for [`Tab`].", {
+        /// Height of one tab row in logical pixels.
+        height: f64 = 26.0,
+        /// Font size of a tab's title.
+        font_size: f64 = 9.5,
+        /// Horizontal padding inside one tab, on each side.
+        padding: f64 = 8.0,
+    }
+}
+
+metrics_group! {
     /// A control popup: the volume and network panels that hang off the bar.
     ///
     /// These are list-shaped rather than calendar-shaped, so they have their own
@@ -497,6 +513,7 @@ pub struct Metrics {
     pub placeholder: Placeholder,
     pub thumbnail: Thumbnail,
     pub panel: Panel,
+    pub tab: Tab,
 }
 
 impl Default for Metrics {
@@ -515,6 +532,7 @@ impl Default for Metrics {
             placeholder: Placeholder::default(),
             thumbnail: Thumbnail::default(),
             panel: Panel::default(),
+            tab: Tab::default(),
         }
     }
 }
@@ -540,6 +558,7 @@ impl Metrics {
         self.placeholder.apply(&patch.placeholder);
         self.thumbnail.apply(&patch.thumbnail);
         self.panel.apply(&patch.panel);
+        self.tab.apply(&patch.tab);
     }
 }
 
@@ -560,6 +579,7 @@ pub struct MetricsPatch {
     pub placeholder: PlaceholderPatch,
     pub thumbnail: ThumbnailPatch,
     pub panel: PanelPatch,
+    pub tab: TabPatch,
 }
 
 metrics_group! {

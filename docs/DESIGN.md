@@ -145,17 +145,80 @@ was just moved.
 
 ## Window arrangement
 
-`layout::arrange` returns `Vec<Placement>` for a workspace. Both modes go through
-it, so the code that moves windows never branches on the mode:
+Tiling mode is an i3-style split tree (`src/tiling.rs`), one per workspace. A
+leaf is a window; every internal node is a container that either lays its
+children out along an axis (`splith` left-to-right, `splitv` top-to-bottom) or
+shows one child at a time behind a title strip (`tabbed`, `stacked`). The tree
+is plain data with plain operations, so where a window lands and what a key does
+to it are unit-tested without a display.
 
-* **stacking** keeps the client's own geometry, clamped to the work area, and
-  rounds to the client's size increments.
-* **tiling** computes a master column and a stack column from the work area,
-  with gaps, and gives the last window in each column the remainder so rounding
-  never leaves a seam.
+* **New windows** open beside the focused one, as a sibling directly after it
+  in whichever container holds it. On an empty workspace the first window is
+  the only child of the workspace root, which splits along
+  `[layouts.tiling] default_orientation` (horizontal on a wide output). A
+  second window therefore opens to the right; a third opens beside whichever
+  window has focus.
+* **`split toggle`** (`super+z`) wraps the focused window in a container of the
+  opposite axis, so the next window opens below it instead of beside it; on a
+  single-child split container it flips that container's axis instead.
+* **`layout` cycling** (`super+r`) changes the container holding the focused
+  window: splith → tabbed → splitv → splith (the i3 config's `layout toggle
+  splith tabbed splitv`); `super+shift+r` cycles the other way. When that
+  container is the workspace root, i3's rule applies: the root's children are
+  wrapped in a new container of the requested layout.
+* **Moving a window** (`super+shift+dir`) is i3's `move <direction>`: siblings in
+  a container running along that axis swap, a window at the edge climbs to the
+  next container along, and a workspace with no container running that axis
+  gets a new outer split (the implicit container: moving one of three columns
+  down leaves the other two in a row with the moved window below).
+* **Resizing** (`super+ctrl+dir`) changes the focused branch's share of its split
+  container by 15 percentage points, taking the change from its siblings.
+* **Focus** (`super+hjkl` or arrows) walks the tree the way i3 does: up to the
+  nearest ancestor whose layout runs along that axis, across one sibling, then
+  down to the leaf that sibling last focused. In a tabbed container left/right
+  therefore moves between tabs, and in a stacked one up/down moves between
+  titles.
+* **Floating** (`super+shift+space`) removes a window from the tree; dialogs and
+  transients never enter it. Floating windows keep their own geometry, clamp to
+  the work area, are centred on request, and stay above tiled windows and tab
+  strips. The `focus:mode` action switches focus between the floating and tiled
+  windows (available as an action for a config that binds it).
+* **The scratchpad** (`super+shift+x` parks, `super+x` shows or hides) keeps a
+  window out of the tree, hidden; showing it returns it floating and centred.
+* **Workspaces** are per workspace; `super+shift+N` moves the focused window to
+  workspace N and attaches it at the root of that workspace's tree.
 
-Switching mode is per workspace (`super+space` by default), and the bar has a
-`layout` module that shows which one is active.
+`layout::Placement` carries a **frame** rectangle: the outer bounds including
+the title strip and side bands. The code that configures a window subtracts the
+decoration to get the client size and adds it back for the frame, so a tiled
+slot fits inside its gap exactly instead of growing past it by a title bar. The
+old master/stack tiling got this wrong and let frames overlap each other and run
+off the work area.
+
+Each mode has its own options under `[layouts.tiling]` and `[layouts.stacking]`,
+so switching a workspace between them with `layout:toggle` brings that mode's
+own numbers with it. Tiling's gaps follow i3: the work area is inset by
+`outer_gap + inner_gap`, and every container puts `inner_gap` between its own
+children. The defaults are the reference setup's `inner_gap = 12`,
+`outer_gap = 0`. Stacking keeps the numbers it always had: `cascade_step = 0`
+(one pixel), `clamp_to_work_area = false`, and `margin = 6`, which is the clear
+space kept around a free window when it is placed or clamped. Nothing in
+`[layouts.tiling]` reaches stacking or the reverse.
+
+A tabbed or stacked container's title strip is its own override-redirect window
+(`src/tabbar.rs`), because the visible child may draw its own decorations (CSD)
+and have no frame to draw tabs into. It uses the title paint and palette,
+`[metrics.tab]` for height/font/padding, and clicking a tab or moving focus
+changes which child is visible; the others are unmapped. `tab_hidden` is kept
+apart from `hidden` so minimising and workspace switching do not forget which
+tab was active.
+
+Stacking stays the **default** layout and is unchanged: every window keeps the
+geometry the client or the user gave it, and each workspace remembers which mode
+it is in. `super+space` (`layout:toggle`) switches a workspace between the two,
+each mode using its own `[layouts.*]` options. The tree is kept up to date even
+while a workspace is in stacking mode, so switching to tiling has every window
+in place.
 
 ### The bar
 

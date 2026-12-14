@@ -26,6 +26,7 @@ use crate::layout::{self, Placement, Rect};
 use crate::sync::SyncState;
 use crate::text::TextEngine;
 use crate::theme::Theme;
+use crate::tiling::{self, Axis, Direction, LayoutKind, Tiling};
 use crate::x11::{Cursors, Output, X11};
 
 /// Reserved space at the edges of an output, from `_NET_WM_STRUT_PARTIAL`.
@@ -60,6 +61,10 @@ fn coalesce_events(events: &mut Vec<Event>) {
 
 pub struct Workspace {
     pub mode: LayoutMode,
+    /// The split tree this workspace tiles with. Kept up to date even while
+    /// the workspace is in stacking mode, so switching modes does not start
+    /// from a flat list.
+    pub tiling: Tiling,
 }
 
 #[derive(Clone, Copy)]
@@ -113,11 +118,16 @@ pub struct Wm {
     pub bars: Vec<Bar>,
     /// One dock per output.
     pub docks: Vec<Dock>,
+    /// Title strips for the tabbed and stacked containers on the current
+    /// workspace, one window each.
+    tab_bars: Vec<crate::tabbar::TabBar>,
+    /// Windows parked on the scratchpad, in the order they were moved there.
+    scratchpad: Vec<Window>,
     /// Resize handshakes, keyed by client window.
     sync: std::collections::HashMap<Window, SyncState>,
 
     keymap: crate::x11::Keymap,
-    bindings: Vec<(Keycode, u16, Action)>,
+    bindings: Vec<(Keycode, u16, Vec<Action>)>,
     wm_check: Window,
     stack_counter: u64,
     struts: Struts,
@@ -274,23 +284,58 @@ pub enum Action {
     Spawn(String),
     Close,
     Launcher,
+    /// Switch the workspace between stacking and tiling.
     ToggleLayout,
     SetLayout(LayoutMode),
     Workspace(usize),
+    /// Move the focused window to another workspace, staying here.
+    MoveToWorkspace(usize),
     FocusDir(Direction),
-    MoveDir(Direction),
-    ResizeDir(Direction),
+    /// Toggle focus between the floating and the tiled windows.
+    FocusMode,
+    /// Move the focused container within the tiling tree; a floating window
+    /// moves by `amount` pixels instead.
+    MoveDir {
+        direction: Direction,
+        amount: Option<i32>,
+    },
+    ResizeDir(ResizeDir),
+    /// Set a floating window's client size in pixels.
+    ResizeSet {
+        width: Option<i32>,
+        height: Option<i32>,
+    },
+    /// Centre the focused floating window in its work area.
+    MoveCenter,
+    /// Change the layout of the container holding the focused window.
+    ContainerLayout(LayoutKind),
+    /// Cycle that container's layout through a sequence (`r` and `shift+r`).
+    CycleLayout(Cycle),
+    /// Wrap the focused window in a split; `None` toggles the direction.
+    Split(Option<LayoutKind>),
     ToggleFullscreen,
+    /// Move a window between floating and tiled; `None` toggles.
+    Floating(Option<bool>),
+    ScratchpadMove,
+    ScratchpadShow,
     Reload,
     Quit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Direction {
-    Left,
-    Right,
-    Up,
-    Down,
+pub enum Cycle {
+    /// splith → tabbed → splitv, as i3's `layout toggle splith tabbed splitv`.
+    Forward,
+    /// The same cycle backwards, as `layout toggle splitv splith tabbed`.
+    Reverse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeDir {
+    GrowWidth,
+    ShrinkWidth,
+    GrowHeight,
+    ShrinkHeight,
 }
 
 fn config_mtimes() -> (Option<SystemTime>, Option<SystemTime>) {
@@ -366,9 +411,26 @@ impl Wm {
             &CreateWindowAux::new().override_redirect(1),
         )?;
 
+        // The workspace root splits along the default orientation: horizontally
+        // on a wide output, vertically on a tall one, unless the config pins it.
+        let root_layout = match config.layouts.tiling.default_orientation {
+            crate::config::DefaultOrientation::Horizontal => LayoutKind::SplitH,
+            crate::config::DefaultOrientation::Vertical => LayoutKind::SplitV,
+            crate::config::DefaultOrientation::Auto => {
+                let primary = outputs
+                    .iter()
+                    .find(|output| output.primary)
+                    .or(outputs.first());
+                match primary {
+                    Some(output) if output.height > output.width => LayoutKind::SplitV,
+                    _ => LayoutKind::SplitH,
+                }
+            }
+        };
         let workspaces = (0..config.general.workspaces.max(1))
             .map(|_| Workspace {
                 mode: config.general.default_layout,
+                tiling: Tiling::with_layout(root_layout),
             })
             .collect();
 
@@ -385,6 +447,8 @@ impl Wm {
             focus: None,
             bars: Vec::new(),
             docks: Vec::new(),
+            tab_bars: Vec::new(),
+            scratchpad: Vec::new(),
             sync: std::collections::HashMap::new(),
             keymap: crate::x11::Keymap::default(),
             bindings: Vec::new(),
@@ -915,10 +979,11 @@ impl Wm {
                 continue;
             };
 
-            let Some(action) = parse_action(action) else {
+            let actions = parse_actions(action);
+            if actions.is_empty() {
                 tracing::warn!(action, "action not understood, ignoring");
                 continue;
-            };
+            }
 
             // Grab with and without the lock modifiers, so a binding keeps
             // working with Caps Lock or Num Lock on.
@@ -933,7 +998,7 @@ impl Wm {
                 );
             }
 
-            self.bindings.push((keycode, mods, action));
+            self.bindings.push((keycode, mods, actions));
         }
 
         self.x11.flush();
@@ -1030,6 +1095,9 @@ impl Wm {
         client.width = geometry.width;
         client.height = geometry.height;
         client.workspace = self.current_workspace;
+        // Dialogs, transients and other non-tileable windows are floating from
+        // the start; ordinary toplevels take a slot in the tiling tree.
+        client.floating = !client.can_tile();
         let stack = self.next_stack();
         client.stack = stack;
 
@@ -1131,7 +1199,22 @@ impl Wm {
         }
 
         let window_id = client.window;
+        let workspace = client.workspace;
+        // The tree is kept up to date even on a stacking workspace, so
+        // switching that workspace to tiling later has every window in it.
+        let tileable = client.can_tile() && !client.floating;
         self.clients.push(client);
+
+        if tileable {
+            // New windows open next to the focused one, as in i3: the anchor
+            // is the focused window when it is in the tree, else the most
+            // recently focused tiled window.
+            let anchor = self
+                .focus
+                .filter(|window| self.workspaces[workspace].tiling.contains(*window))
+                .or_else(|| self.tiled_anchor(workspace, Some(window_id)));
+            self.workspaces[workspace].tiling.insert(window_id, anchor);
+        }
 
         self.arrange_current();
         if !existing {
@@ -1202,7 +1285,12 @@ impl Wm {
         // initial position even when the user did not choose one. Respect only
         // an explicit USPosition, and still ignore its 0,0 default.
         let positioned = client.hints.user_position && (client.x != 0 || client.y != 0);
-        if !positioned && self.workspaces[self.current_workspace].mode == LayoutMode::Stacking {
+        // In tiling mode a window that can tile is placed by the tree, so only
+        // floating windows (dialogs, transients) need a spot chosen for them.
+        // Stacking places everything.
+        let will_tile =
+            self.workspaces[self.current_workspace].mode == LayoutMode::Tiling && client.can_tile();
+        if !positioned && !will_tile {
             let frame_rect = |existing: &Client| {
                 let existing_metrics = self.metrics().scaled(existing.decoration_scale);
                 let (width, height) = existing_metrics.frame_size(existing.width, existing.height);
@@ -1271,7 +1359,13 @@ impl Wm {
                 (work_area, center_x, center_y, avoid)
             };
 
-            let gap = i32::from(self.config.general.outer_gap);
+            // Free placement is a stacking-mode rule, and a floating window on
+            // a tiled workspace is placed the same way; each mode keeps its own
+            // margin so switching does not move the dialogs around.
+            let gap = i32::from(match self.workspaces[self.current_workspace].mode {
+                LayoutMode::Stacking => self.config.layouts.stacking.margin,
+                LayoutMode::Tiling => self.config.layouts.tiling.outer_gap,
+            });
             let step = i32::from(self.config.layouts.stacking.cascade_step.max(1));
             let mut xs = vec![
                 center_x,
@@ -1710,6 +1804,11 @@ impl Wm {
 
         let client = self.clients.remove(index);
         self.window_pulses.retain(|pulse| pulse.window != window);
+        self.scratchpad.retain(|entry| *entry != window);
+        self.workspaces[client.workspace].tiling.remove(window);
+        if self.tab_bars.iter().any(|bar| bar.window == window) {
+            self.tab_bars.retain(|bar| bar.window != window);
+        }
         let closing = self.closing.remove(&window);
 
         if closing || destroyed {
@@ -1733,12 +1832,17 @@ impl Wm {
             let _ = self.x11.conn.destroy_window(frame);
         }
 
-        if self.focus == Some(window) {
+        let was_focused = self.focus == Some(window);
+        if was_focused {
             self.focus = None;
-            self.focus_next();
         }
 
+        // Arrange first so a tabbed container whose active child closed maps
+        // its next child before focus looks for somewhere to go.
         self.arrange_current();
+        if was_focused {
+            self.focus_next();
+        }
         self.update_client_list();
         self.refresh_dock();
         self.x11.flush();
@@ -1747,13 +1851,10 @@ impl Wm {
     // ------------------------------------------------------------------ focus
 
     pub fn focus_window(&mut self, window: Window) {
-        if let Some(client) = self.clients.iter().find(|client| client.window == window) {
-            if client.hidden {
-                return;
-            }
-        } else {
-            return;
-        }
+        let workspace = match self.clients.iter().find(|client| client.window == window) {
+            Some(client) if !client.hidden => client.workspace,
+            _ => return,
+        };
 
         let previous = self.focus;
         self.focus = Some(window);
@@ -1762,6 +1863,14 @@ impl Wm {
         for client in &mut self.clients {
             client.focused = client.window == window;
         }
+
+        // Record the focused branch in the workspace tree. A tabbed or stacked
+        // container switches which child is visible, so the layout is redone.
+        let tab_changed = self
+            .workspaces
+            .get(workspace)
+            .is_some_and(|ws| ws.mode == LayoutMode::Tiling)
+            && self.workspaces[workspace].tiling.focus(window);
 
         let _ =
             self.x11
@@ -1785,6 +1894,10 @@ impl Wm {
             .x11
             .set_cardinals(self.x11.root, self.x11.atoms.net_active_window, &[window]);
 
+        if tab_changed && workspace == self.current_workspace {
+            self.arrange_current();
+        }
+
         if let Err(err) = self.redraw_bar() {
             tracing::warn!(%err, "cannot redraw the bar");
         }
@@ -1797,7 +1910,9 @@ impl Wm {
         let candidate = self
             .clients
             .iter()
-            .filter(|client| client.workspace == self.current_workspace && !client.hidden)
+            .filter(|client| {
+                client.workspace == self.current_workspace && !client.hidden && !client.tab_hidden
+            })
             .filter(|client| client.kind != Kind::Dock)
             .max_by_key(|client| client.stack)
             .map(|client| client.window);
@@ -1817,6 +1932,56 @@ impl Wm {
     }
 
     fn focus_direction(&mut self, direction: Direction) {
+        if self.workspaces[self.current_workspace].mode == LayoutMode::Tiling {
+            // A floating window on a tiled workspace walks between the other
+            // floating windows on left/right; up/down stays put, as i3 does.
+            if let Some(window) = self.focus {
+                if self
+                    .clients
+                    .iter()
+                    .find(|client| client.window == window)
+                    .is_some_and(is_floating)
+                {
+                    if matches!(direction, Direction::Left | Direction::Right) {
+                        let mut floating: Vec<(u64, Window)> = self
+                            .clients
+                            .iter()
+                            .filter(|client| {
+                                client.workspace == self.current_workspace
+                                    && !client.hidden
+                                    && is_floating(client)
+                            })
+                            .map(|client| (client.stack, client.window))
+                            .collect();
+                        floating.sort_by_key(|(stack, _)| *stack);
+                        if !floating.is_empty() {
+                            let count = floating.len();
+                            let position = floating
+                                .iter()
+                                .position(|(_, entry)| *entry == window)
+                                .unwrap_or(0);
+                            let next = if direction == Direction::Right {
+                                (position + 1) % count
+                            } else {
+                                (position + count - 1) % count
+                            };
+                            if let Some((_, target)) = floating.get(next) {
+                                self.focus_window(*target);
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+            if let Some(window) = self.workspaces[self.current_workspace]
+                .tiling
+                .focus_dir(self.focus, direction)
+            {
+                self.focus_window(window);
+            }
+            return;
+        }
+
         let Some(current) = self
             .focus
             .and_then(|window| self.clients.iter().find(|client| client.window == window))
@@ -1865,21 +2030,54 @@ impl Wm {
         // Read before the client borrow: `next_stack` needs the whole WM.
         let stack = self.next_stack();
 
-        let Some(client) = self
+        let Some(index) = self
             .clients
-            .iter_mut()
-            .find(|client| client.window == window)
+            .iter()
+            .position(|client| client.window == window)
         else {
             return;
         };
-        client.stack = stack;
-        let outer = client.outer();
+        self.clients[index].stack = stack;
+        let outer = self.clients[index].outer();
+        let floating = is_floating(&self.clients[index]);
         tracing::debug!(window, outer, "raise");
 
         let _ = self.x11.conn.configure_window(
             outer,
             &ConfigureWindowAux::new().stack_mode(x11rb::protocol::xproto::StackMode::ABOVE),
         );
+
+        if !floating {
+            // Floating windows stay above tiled ones (i3's rule). Raising a
+            // tiled window - a focus change, a map - must not cover them, so
+            // the visible floaters come back up over it in their own order and
+            // get new stack numbers, which keeps hit testing agreeing with
+            // what is on screen.
+            let current = self.current_workspace;
+            let mut floaters: Vec<(u64, usize)> = self
+                .clients
+                .iter()
+                .enumerate()
+                .filter(|(_, client)| {
+                    client.workspace == current
+                        && !client.hidden
+                        && !client.fullscreen
+                        && is_floating(client)
+                })
+                .map(|(index, client)| (client.stack, index))
+                .collect();
+            floaters.sort_by_key(|(stack, _)| *stack);
+            for (_, index) in floaters {
+                let stack = self.next_stack();
+                self.clients[index].stack = stack;
+                let outer = self.clients[index].outer();
+                let _ = self.x11.conn.configure_window(
+                    outer,
+                    &ConfigureWindowAux::new()
+                        .stack_mode(x11rb::protocol::xproto::StackMode::ABOVE),
+                );
+            }
+        }
 
         self.restack_above();
         self.update_client_list();
@@ -2167,6 +2365,13 @@ impl Wm {
         let mode = self.workspaces[self.current_workspace].mode;
         let work_area = self.work_area_for(0, 0);
 
+        // Leaving tiling: children hidden by a tab must be mapped again and
+        // the strips removed, and that has to happen before the placement list
+        // borrows the clients. In stacking mode every window shows.
+        if mode == LayoutMode::Stacking {
+            self.clear_tab_state();
+        }
+
         let visible: Vec<&Client> = self
             .clients
             .iter()
@@ -2174,13 +2379,246 @@ impl Wm {
             .filter(|client| client.kind != Kind::Dock && client.kind != Kind::Desktop)
             .collect();
 
-        let placements = layout::arrange(&self.config, mode, work_area, &visible);
+        let (placements, arrangement) = match mode {
+            LayoutMode::Stacking => (layout::stacking(&self.config, work_area, &visible), None),
+            LayoutMode::Tiling => {
+                let inner = i32::from(self.config.layouts.tiling.inner_gap);
+                // i3's gaps: the inner gap also sits at the outer edge, and the
+                // outer gap is added to it. Each container adds the inner gap
+                // only between its own children, so adjacent windows are
+                // exactly one gap apart at every depth.
+                let area = layout::tiling_area(&self.config, work_area);
+                let tab_row = self.tab_row_height();
+                let arrangement = self.workspaces[self.current_workspace]
+                    .tiling
+                    .arrange(area, inner, tab_row);
+                let tiling = &self.workspaces[self.current_workspace].tiling;
+                let floating_clients: Vec<&Client> = visible
+                    .iter()
+                    .copied()
+                    .filter(|client| !tiling.contains(client.window))
+                    .collect();
+                let mut placements = arrangement.placements.clone();
+                placements.extend(layout::floating(&self.config, work_area, &floating_clients));
+                (placements, Some(arrangement))
+            }
+        };
 
         for placement in placements {
             self.apply_placement(placement);
         }
 
+        if let Some(arrangement) = arrangement {
+            self.apply_tab_visibility(&arrangement);
+            self.update_tab_bars(&arrangement);
+            self.restack_layers();
+        }
+
         self.update_work_area().ok();
+    }
+
+    /// Drop the tab strips and un-hide everything a tab was hiding. Called
+    /// when a workspace leaves tiling mode.
+    fn clear_tab_state(&mut self) {
+        let current = self.current_workspace;
+        let mut changes = Vec::new();
+        for (index, client) in self.clients.iter().enumerate() {
+            if client.workspace == current && client.tab_hidden {
+                changes.push(index);
+            }
+        }
+        for index in changes {
+            self.clients[index].tab_hidden = false;
+            if !self.clients[index].hidden {
+                let outer = self.clients[index].outer();
+                let _ = self.x11.conn.map_window(outer);
+            }
+        }
+        for mut bar in std::mem::take(&mut self.tab_bars) {
+            bar.close(&self.x11);
+        }
+    }
+
+    /// Hide the inactive children of tabbed and stacked containers and show the
+    /// active one. Mapping is `!hidden && !tab_hidden`, so a window hidden by a
+    /// tab does not lose its place when it is minimised or its workspace is
+    /// left, and vice versa.
+    fn apply_tab_visibility(&mut self, arrangement: &tiling::Arrangement) {
+        let current = self.current_workspace;
+        let shown: std::collections::HashSet<Window> =
+            arrangement.visible.iter().copied().collect();
+        let tiling = &self.workspaces[current].tiling;
+        let mut changes: Vec<(usize, bool)> = Vec::new();
+        for (index, client) in self.clients.iter().enumerate() {
+            if client.workspace != current
+                || client.kind == Kind::Dock
+                || client.kind == Kind::Desktop
+            {
+                continue;
+            }
+            let in_tree = tiling.contains(client.window);
+            let should_hide = in_tree && !shown.contains(&client.window);
+            if client.tab_hidden != should_hide {
+                changes.push((index, should_hide));
+            }
+        }
+        for (index, should_hide) in changes {
+            self.clients[index].tab_hidden = should_hide;
+            if self.clients[index].hidden {
+                continue;
+            }
+            let outer = self.clients[index].outer();
+            if should_hide {
+                let _ = self.x11.conn.unmap_window(outer);
+            } else {
+                let _ = self.x11.conn.map_window(outer);
+            }
+        }
+    }
+
+    /// Keep one title strip window per visible tabbed or stacked container.
+    fn update_tab_bars(&mut self, arrangement: &tiling::Arrangement) {
+        let scale = self.tiling_scale();
+        let mut wanted: Vec<(u64, LayoutKind, Rect, Vec<crate::tabbar::TabEntry>, usize)> =
+            Vec::new();
+        for strip in &arrangement.strips {
+            let entries: Vec<crate::tabbar::TabEntry> = strip
+                .members
+                .iter()
+                .enumerate()
+                .map(|(index, members)| {
+                    let label =
+                        self.tab_label(members, strip.child_layouts.get(index).copied().flatten());
+                    let target = strip.targets.get(index).copied().unwrap_or(0);
+                    crate::tabbar::TabEntry { label, target }
+                })
+                .collect();
+            wanted.push((
+                strip.container,
+                strip.layout,
+                strip.rect,
+                entries,
+                strip.active,
+            ));
+        }
+
+        // A strip whose container is no longer visible has no window any more.
+        let mut kept = Vec::new();
+        for mut bar in std::mem::take(&mut self.tab_bars) {
+            if wanted
+                .iter()
+                .any(|(container, ..)| *container == bar.container)
+            {
+                kept.push(bar);
+            } else {
+                bar.close(&self.x11);
+            }
+        }
+        self.tab_bars = kept;
+
+        for (container, layout, rect, entries, active) in wanted {
+            if let Some(bar) = self
+                .tab_bars
+                .iter_mut()
+                .find(|bar| bar.container == container)
+            {
+                bar.update(&self.x11, layout, rect, scale, entries, active);
+            } else {
+                match crate::tabbar::TabBar::open(&self.x11, container, layout, rect, scale) {
+                    Ok(mut bar) => {
+                        bar.update(&self.x11, layout, rect, scale, entries, active);
+                        self.tab_bars.push(bar);
+                    }
+                    Err(err) => tracing::warn!(%err, "cannot create a tab strip"),
+                }
+            }
+        }
+
+        let mut bars = std::mem::take(&mut self.tab_bars);
+        for bar in &mut bars {
+            bar.set_mapped(&self.x11, true);
+            if let Err(err) = bar.paint(&self.x11, &mut self.theme, &self.text) {
+                tracing::warn!(%err, "cannot paint a tab strip");
+            }
+        }
+        self.tab_bars = bars;
+        self.x11.flush();
+    }
+
+    /// The text on a tab. A child that is a nested container is named the way
+    /// i3 names one: the layout letter and the titles it holds.
+    fn tab_label(&self, members: &[Window], child_layout: Option<LayoutKind>) -> String {
+        let title = |window: Window| -> String {
+            self.clients
+                .iter()
+                .find(|client| client.window == window)
+                .map(|client| {
+                    if client.title.is_empty() {
+                        client.class.clone()
+                    } else {
+                        client.title.clone()
+                    }
+                })
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| "window".to_string())
+        };
+        match members {
+            [] => String::new(),
+            [only] => title(*only),
+            many => {
+                let prefix = match child_layout {
+                    Some(LayoutKind::SplitV) => "V",
+                    Some(LayoutKind::Stacked) => "S",
+                    Some(LayoutKind::Tabbed) => "T",
+                    _ => "H",
+                };
+                let titles: Vec<String> = many.iter().map(|window| title(*window)).collect();
+                format!("{prefix}[{}]", titles.join(" "))
+            }
+        }
+    }
+
+    /// The output the tiling work area belongs to.
+    fn tiling_output_index(&self) -> usize {
+        self.outputs
+            .iter()
+            .position(|output| output.contains(0, 0))
+            .or_else(|| self.outputs.iter().position(|output| output.primary))
+            .unwrap_or(0)
+    }
+
+    fn tiling_scale(&self) -> f64 {
+        self.outputs
+            .get(self.tiling_output_index())
+            .map_or(1.0, |output| output.scale)
+    }
+
+    /// Height of one tab or stacked title row, in device pixels.
+    fn tab_row_height(&self) -> i32 {
+        let height = self.theme.metrics.tab.height * self.tiling_scale();
+        (height.round() as i32).max(1)
+    }
+
+    /// Restore the layer order after a layout pass: tab strips above the tiled
+    /// frames, floating windows above the strips, fullscreen and pinned
+    /// windows above everything.
+    fn restack_layers(&mut self) {
+        let current = self.current_workspace;
+        let mut floating: Vec<(u64, Window)> = self
+            .clients
+            .iter()
+            .filter(|client| client.workspace == current && !client.hidden && !client.tab_hidden)
+            .filter(|client| is_floating(client) && !client.fullscreen)
+            .map(|client| (client.stack, client.outer()))
+            .collect();
+        floating.sort_by_key(|(stack, _)| *stack);
+        for (_, window) in floating {
+            let _ = self.x11.conn.configure_window(
+                window,
+                &ConfigureWindowAux::new().stack_mode(x11rb::protocol::xproto::StackMode::ABOVE),
+            );
+        }
+        self.restack_above();
     }
 
     fn apply_placement(&mut self, placement: Placement) {
@@ -2240,46 +2678,40 @@ impl Wm {
             }
         }
 
-        // Per axis: a maximised/fullscreen axis has the work-area rectangle as
-        // the frame, while the other axis keeps the client size the placement
-        // carried. Converting the whole rect at once shrank the non-maximised
-        // axis by its decoration every time one EWMH axis arrived alone.
-        let frame_axis = fullscreen || maximized_horz;
-        let vert_axis = fullscreen || maximized_vert;
+        // The placement rect is the frame. The client inside it is the frame
+        // minus the decoration; that is what makes a tiled slot fit inside its
+        // gap instead of growing past it by a title bar and two side bands.
+        let horizontal_fixed = fullscreen || maximized_horz;
+        let vertical_fixed = fullscreen || maximized_vert;
 
         let mut width = if fullscreen {
             rect.width
-        } else if maximized_horz {
+        } else {
             rect.width
                 .saturating_sub(metrics.side.saturating_mul(2))
                 .max(1)
-        } else {
-            rect.width
         };
         let mut height = if fullscreen {
             rect.height
-        } else if maximized_vert {
+        } else {
             rect.height
                 .saturating_sub(metrics.title_height.saturating_add(metrics.bottom))
                 .max(1)
-        } else {
-            rect.height
         };
 
         if !fullscreen && !maximized_horz && !maximized_vert {
-            (width, height) = {
-                let hints = self.clients[index].hints;
-                let (w, h) = hints.apply(u32::from(width), u32::from(height));
-                (w as u16, h as u16)
-            };
+            let hints = self.clients[index].hints;
+            let (w, h) = hints.apply(u32::from(width), u32::from(height));
+            width = w as u16;
+            height = h as u16;
         }
 
-        let frame_width = if frame_axis {
+        let frame_width = if horizontal_fixed {
             rect.width
         } else {
             width.saturating_add(metrics.side.saturating_mul(2))
         };
-        let frame_height = if vert_axis {
+        let frame_height = if vertical_fixed {
             rect.height
         } else {
             height
@@ -2291,12 +2723,12 @@ impl Wm {
         // allowed to move on so it cannot hang below the dock by the height of
         // its own decoration.
         let area = self.work_area_for(rect.x, rect.y);
-        if !frame_axis {
+        if !horizontal_fixed {
             let max_x = area.right() - i32::from(frame_width);
             rect.x =
                 i32::from(rect.x).clamp(i32::from(area.x), max_x.max(i32::from(area.x))) as i16;
         }
-        if !vert_axis {
+        if !vertical_fixed {
             let max_y = area.bottom() - i32::from(frame_height);
             rect.y =
                 i32::from(rect.y).clamp(i32::from(area.y), max_y.max(i32::from(area.y))) as i16;
@@ -2497,11 +2929,12 @@ impl Wm {
     fn set_visibility(&mut self, index: usize, hidden: bool) {
         self.clients[index].hidden = hidden;
         let outer = self.clients[index].outer();
+        let mapped = !hidden && !self.clients[index].tab_hidden;
 
-        if hidden {
-            let _ = self.x11.conn.unmap_window(outer);
-        } else {
+        if mapped {
             let _ = self.x11.conn.map_window(outer);
+        } else {
+            let _ = self.x11.conn.unmap_window(outer);
         }
 
         let state = if hidden { 3 } else { 1 };
@@ -3086,11 +3519,31 @@ impl Wm {
                     // The press raised it, but focus-follows-mouse may have
                     // raised another window while the pointer was outside the
                     // frame; put the window the user was moving back on top.
-                    self.focus_window(drag.window);
+                    self.finish_drag(drag.window);
                     self.x11.flush();
                 }
             }
             Event::MotionNotify(event) => {
+                if self.drag.is_none()
+                    && let Some(index) = self
+                        .tab_bars
+                        .iter()
+                        .position(|bar| bar.contains(event.event))
+                {
+                    let changed = self.tab_bars[index]
+                        .pointer_motion(i32::from(event.event_x), i32::from(event.event_y));
+                    if changed {
+                        let mut bars = std::mem::take(&mut self.tab_bars);
+                        if let Err(err) = bars[index].paint(&self.x11, &mut self.theme, &self.text)
+                        {
+                            tracing::warn!(%err, "cannot paint a tab strip");
+                        }
+                        self.tab_bars = bars;
+                        self.x11.flush();
+                    }
+                    return Ok(());
+                }
+
                 if self.drag.is_none()
                     && let Some(index) = self
                         .bars
@@ -3188,6 +3641,23 @@ impl Wm {
                 self.handle_motion(event);
             }
             Event::LeaveNotify(event) => {
+                if let Some(index) = self
+                    .tab_bars
+                    .iter()
+                    .position(|bar| bar.contains(event.event))
+                {
+                    if self.tab_bars[index].pointer_leave() {
+                        let mut bars = std::mem::take(&mut self.tab_bars);
+                        if let Err(err) = bars[index].paint(&self.x11, &mut self.theme, &self.text)
+                        {
+                            tracing::warn!(%err, "cannot paint a tab strip");
+                        }
+                        self.tab_bars = bars;
+                        self.x11.flush();
+                    }
+                    return Ok(());
+                }
+
                 if self.decor_hover.as_ref().is_some_and(|(_, _)| {
                     self.clients
                         .iter()
@@ -3280,6 +3750,22 @@ impl Wm {
                 }
             }
             Event::Expose(event) => {
+                if let Some(index) = self
+                    .tab_bars
+                    .iter()
+                    .position(|bar| bar.contains(event.window))
+                {
+                    let mut bars = std::mem::take(&mut self.tab_bars);
+                    let sent = bars[index].expose(&self.x11).unwrap_or(false);
+                    if !sent
+                        && let Err(err) = bars[index].paint(&self.x11, &mut self.theme, &self.text)
+                    {
+                        tracing::warn!(%err, "cannot paint a tab strip");
+                    }
+                    self.tab_bars = bars;
+                    return Ok(());
+                }
+
                 if let Some(index) = self.bars.iter().position(|bar| bar.contains(event.window)) {
                     let mut bar = self.bars.remove(index);
                     let result = bar.expose(self, event.window);
@@ -3687,16 +4173,26 @@ impl Wm {
             }
         }
 
-        let action = self
+        let actions = self
             .bindings
             .iter()
             .find(|(code, binding_mods, _)| {
                 *code == keycode && (mods & !u16::from(ModMask::LOCK)) == *binding_mods
             })
-            .map(|(_, _, action)| action.clone());
+            .map(|(_, _, actions)| actions.clone());
 
-        let Some(action) = action else { return };
+        let Some(actions) = actions else { return };
 
+        for action in actions {
+            self.run_action(action);
+        }
+
+        self.x11.flush();
+    }
+
+    /// Execute one parsed action. A binding may list several, separated by
+    /// commas, and they run in order.
+    fn run_action(&mut self, action: Action) {
         match action {
             Action::Spawn(command) => {
                 crate::spawn::command(&command);
@@ -3713,10 +4209,20 @@ impl Wm {
                     LayoutMode::Stacking => LayoutMode::Tiling,
                     LayoutMode::Tiling => LayoutMode::Stacking,
                 };
+                if workspace.mode == LayoutMode::Tiling
+                    && let Some(window) = self.focus
+                {
+                    self.workspaces[self.current_workspace].tiling.focus(window);
+                }
                 self.arrange_current();
             }
             Action::SetLayout(mode) => {
                 self.workspaces[self.current_workspace].mode = mode;
+                if mode == LayoutMode::Tiling
+                    && let Some(window) = self.focus
+                {
+                    self.workspaces[self.current_workspace].tiling.focus(window);
+                }
                 self.arrange_current();
             }
             Action::Workspace(index) => {
@@ -3724,10 +4230,20 @@ impl Wm {
                     self.switch_workspace(index);
                 }
             }
+            Action::MoveToWorkspace(index) => self.move_to_workspace(index),
             Action::FocusDir(direction) => self.focus_direction(direction),
-            Action::MoveDir(direction) => self.move_focused(direction),
-            Action::ResizeDir(direction) => self.resize_focused(direction),
+            Action::FocusMode => self.focus_mode_toggle(),
+            Action::MoveDir { direction, amount } => self.move_focused(direction, amount),
+            Action::ResizeDir(op) => self.resize_focused(op),
+            Action::ResizeSet { width, height } => self.resize_set(width, height),
+            Action::MoveCenter => self.center_focused(),
+            Action::ContainerLayout(kind) => self.set_container_layout(kind),
+            Action::CycleLayout(cycle) => self.cycle_container_layout(cycle),
+            Action::Split(kind) => self.split_focused(kind),
             Action::ToggleFullscreen => self.toggle_fullscreen(),
+            Action::Floating(on) => self.set_floating_focused(on),
+            Action::ScratchpadMove => self.move_to_scratchpad(),
+            Action::ScratchpadShow => self.scratchpad_show(),
             Action::Reload => {
                 if let Err(err) = self.reload() {
                     tracing::warn!(%err, "cannot reload the configuration");
@@ -3743,8 +4259,6 @@ impl Wm {
                 std::process::exit(0);
             }
         }
-
-        self.x11.flush();
     }
 
     pub fn focus_workspace(&mut self, index: usize) {
@@ -3762,7 +4276,8 @@ impl Wm {
             client.hidden = !visible;
 
             let outer = client.outer();
-            let request = if visible {
+            let mapped = visible && !client.tab_hidden;
+            let request = if mapped {
                 self.x11.conn.map_window(outer)
             } else {
                 self.x11.conn.unmap_window(outer)
@@ -3825,70 +4340,110 @@ impl Wm {
         self.x11.flush();
     }
 
-    fn move_focused(&mut self, direction: Direction) {
+    /// Move the focused window in a direction.
+    ///
+    /// A tiled window moves within the split tree, which is what i3's `move
+    /// left` does: it swaps with a sibling or leaves its container for the next
+    /// one along. A floating window - or any window in stacking mode - moves by
+    /// `amount` pixels instead, the `move left 360 px` form.
+    fn move_focused(&mut self, direction: Direction, amount: Option<i32>) {
         let Some(window) = self.focus else { return };
         let Some(index) = self.clients.iter().position(|c| c.window == window) else {
             return;
         };
-        if !self.clients[index].tiles() {
+        if self.clients[index].fullscreen {
             return;
         }
-
-        // Swapping is a layout concern: rotate the window's position in the
-        // client list, then re-arrange.
-        let tileable: Vec<usize> = self
-            .clients
-            .iter()
-            .enumerate()
-            .filter(|(_, client)| {
-                client.workspace == self.current_workspace && client.tiles() && !client.hidden
-            })
-            .map(|(index, _)| index)
-            .collect();
-
-        let Some(position) = tileable.iter().position(|&i| i == index) else {
-            return;
-        };
-
-        let target = match direction {
-            Direction::Left | Direction::Up => position.checked_sub(1),
-            Direction::Right | Direction::Down => {
-                if position + 1 < tileable.len() {
-                    Some(position + 1)
-                } else {
-                    None
-                }
+        let mode = self.workspaces[self.current_workspace].mode;
+        let floating = mode == LayoutMode::Stacking
+            || self.clients[index].floating
+            || !self.clients[index].can_tile();
+        if !floating {
+            if self.workspaces[self.current_workspace]
+                .tiling
+                .move_dir(window, direction)
+            {
+                self.arrange_current();
+                self.x11.flush();
             }
-        };
-
-        if let Some(target) = target {
-            let other = tileable[target];
-            self.clients.swap(index, other);
-            self.arrange_current();
+            return;
         }
+
+        let step = amount.filter(|amount| *amount > 0).unwrap_or(10);
+        let (dx, dy) = match direction {
+            Direction::Left => (-step, 0),
+            Direction::Right => (step, 0),
+            Direction::Up => (0, -step),
+            Direction::Down => (0, step),
+        };
+        let client = &self.clients[index];
+        let (frame_width, frame_height) = if client.frame.is_some() {
+            self.metrics()
+                .scaled(client.decoration_scale)
+                .frame_size(client.width, client.height)
+        } else {
+            (client.width, client.height)
+        };
+        let area = self.work_area_for(client.x, client.y);
+        let max_x = area.right() - i32::from(frame_width);
+        let max_y = area.bottom() - i32::from(frame_height);
+        let x = (i32::from(client.x) + dx).clamp(i32::from(area.x), max_x.max(i32::from(area.x)));
+        let y = (i32::from(client.y) + dy).clamp(i32::from(area.y), max_y.max(i32::from(area.y)));
+        self.clients[index].x = x as i16;
+        self.clients[index].y = y as i16;
+        let outer = self.clients[index].outer();
+        let _ = self
+            .x11
+            .conn
+            .configure_window(outer, &ConfigureWindowAux::new().x(x).y(y));
+        self.placement_dirty.insert(window);
+        self.focus_window(window);
+        self.x11.flush();
     }
 
-    /// Keyboard resize of the focused window, in stacking mode.
-    fn resize_focused(&mut self, direction: Direction) {
+    /// Resize the focused window.
+    ///
+    /// On a tiled window this changes its share of the split container by 15
+    /// percentage points, the i3 `resize ... 15 ppt` half. A floating window
+    /// (and any window in stacking mode) changes its client size by 100 pixels,
+    /// the `100 px` half.
+    fn resize_focused(&mut self, op: ResizeDir) {
         let Some(window) = self.focus else { return };
         let Some(index) = self.clients.iter().position(|c| c.window == window) else {
             return;
         };
-
         let client = &self.clients[index];
         if client.fullscreen || (client.maximized_horz && client.maximized_vert) {
             return;
         }
 
-        let step = (24.0 * client.decoration_scale).round().max(1.0) as i32;
+        let mode = self.workspaces[self.current_workspace].mode;
+        let tiled = mode == LayoutMode::Tiling && client.tiles();
+        if tiled {
+            let (axis, grow) = match op {
+                ResizeDir::GrowWidth => (Axis::Horizontal, true),
+                ResizeDir::ShrinkWidth => (Axis::Horizontal, false),
+                ResizeDir::GrowHeight => (Axis::Vertical, true),
+                ResizeDir::ShrinkHeight => (Axis::Vertical, false),
+            };
+            if self.workspaces[self.current_workspace]
+                .tiling
+                .resize(window, axis, grow, 0.15)
+            {
+                self.arrange_current();
+                self.x11.flush();
+            }
+            return;
+        }
+
+        let step = 100;
         let mut width = i32::from(client.width);
         let mut height = i32::from(client.height);
-
-        match direction {
-            Direction::Left => width -= step,
-            Direction::Right => width += step,
-            Direction::Up => height -= step,
-            Direction::Down => height += step,
+        match op {
+            ResizeDir::ShrinkWidth => width -= step,
+            ResizeDir::GrowWidth => width += step,
+            ResizeDir::ShrinkHeight => height -= step,
+            ResizeDir::GrowHeight => height += step,
         }
 
         let hints = client.hints;
@@ -3903,15 +4458,336 @@ impl Wm {
 
         self.clients[index].width = width.clamp(min_width, max_width).max(1) as u16;
         self.clients[index].height = height.clamp(min_height, max_height).max(1) as u16;
-        let window = self.clients[index].window;
         self.placement_dirty.insert(window);
-
         self.arrange_current();
         self.redraw_decoration(window);
         self.x11.flush();
     }
 
+    /// Set the focused floating window's client size in pixels
+    /// (`resize:set 708 385`).
+    fn resize_set(&mut self, width: Option<i32>, height: Option<i32>) {
+        let Some(window) = self.focus else { return };
+        let Some(index) = self.clients.iter().position(|c| c.window == window) else {
+            return;
+        };
+        if !is_floating(&self.clients[index]) {
+            return;
+        }
+        let hints = self.clients[index].hints;
+        let mut wanted_width = width.map_or(u32::from(self.clients[index].width), |w| w as u32);
+        let mut wanted_height = height.map_or(u32::from(self.clients[index].height), |h| h as u32);
+        wanted_width = wanted_width.max(1);
+        wanted_height = wanted_height.max(1);
+        let (width, height) = hints.apply(wanted_width, wanted_height);
+        let area = self.work_area_for(self.clients[index].x, self.clients[index].y);
+        let metrics = self.metrics().scaled(self.clients[index].decoration_scale);
+        let max_width = area
+            .width
+            .saturating_sub(metrics.side.saturating_mul(2))
+            .max(1);
+        let max_height = area
+            .height
+            .saturating_sub(metrics.title_height.saturating_add(metrics.bottom))
+            .max(1);
+        self.clients[index].width = (width as u16).min(max_width).max(1);
+        self.clients[index].height = (height as u16).min(max_height).max(1);
+        self.placement_dirty.insert(window);
+        self.arrange_current();
+        self.x11.flush();
+    }
+
+    /// Centre the focused floating window in its work area (`move:center`).
+    fn center_focused(&mut self) {
+        let Some(window) = self.focus else { return };
+        let Some(index) = self.clients.iter().position(|c| c.window == window) else {
+            return;
+        };
+        if !is_floating(&self.clients[index]) {
+            return;
+        }
+        self.center_client(index);
+        self.placement_dirty.insert(window);
+        self.arrange_current();
+        self.x11.flush();
+    }
+
+    fn center_client(&mut self, index: usize) {
+        let client = &self.clients[index];
+        let (frame_width, frame_height) = if client.frame.is_some() {
+            self.metrics()
+                .scaled(client.decoration_scale)
+                .frame_size(client.width, client.height)
+        } else {
+            (client.width, client.height)
+        };
+        let area = self.work_area_for(client.x, client.y);
+        let x = i32::from(area.x) + (i32::from(area.width) - i32::from(frame_width)) / 2;
+        let y = i32::from(area.y) + (i32::from(area.height) - i32::from(frame_height)) / 2;
+        self.clients[index].x = x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        self.clients[index].y = y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+    }
+
+    /// Change the layout of the container holding the focused window
+    /// (`layout:tabbed`, `layout:cycle` and friends).
+    fn set_container_layout(&mut self, kind: LayoutKind) {
+        let Some(window) = self.focus else { return };
+        if self.workspaces[self.current_workspace].mode != LayoutMode::Tiling {
+            return;
+        }
+        if self.workspaces[self.current_workspace]
+            .tiling
+            .set_layout(window, kind)
+        {
+            self.arrange_current();
+            self.x11.flush();
+        }
+    }
+
+    fn cycle_container_layout(&mut self, cycle: Cycle) {
+        let Some(window) = self.focus else { return };
+        if self.workspaces[self.current_workspace].mode != LayoutMode::Tiling {
+            return;
+        }
+        let sequence = match cycle {
+            Cycle::Forward => [LayoutKind::SplitH, LayoutKind::Tabbed, LayoutKind::SplitV],
+            Cycle::Reverse => [LayoutKind::SplitV, LayoutKind::SplitH, LayoutKind::Tabbed],
+        };
+        if self.workspaces[self.current_workspace]
+            .tiling
+            .cycle_layout(window, &sequence)
+        {
+            self.arrange_current();
+            self.x11.flush();
+        }
+    }
+
+    /// Wrap the focused window in a split container (`split:toggle`).
+    fn split_focused(&mut self, kind: Option<LayoutKind>) {
+        let Some(window) = self.focus else { return };
+        if self.workspaces[self.current_workspace].mode != LayoutMode::Tiling {
+            return;
+        }
+        let changed = match kind {
+            Some(kind) => self.workspaces[self.current_workspace]
+                .tiling
+                .split(window, kind),
+            None => self.workspaces[self.current_workspace]
+                .tiling
+                .split_toggle(window),
+        };
+        if changed {
+            self.arrange_current();
+            self.x11.flush();
+        }
+    }
+
+    /// Float or tile the focused window.
+    fn set_floating_focused(&mut self, want: Option<bool>) {
+        let Some(window) = self.focus else { return };
+        let Some(index) = self.clients.iter().position(|c| c.window == window) else {
+            return;
+        };
+        if !self.clients[index].can_tile() {
+            return;
+        }
+        let workspace = self.clients[index].workspace;
+        let mode = self.workspaces[workspace].mode;
+        // In stacking mode every window is already free-positioned, so there
+        // is nothing to float and the tree stays as it is.
+        if mode != LayoutMode::Tiling {
+            return;
+        }
+        let current = self.clients[index].floating;
+        let target = want.unwrap_or(!current);
+        if target == current {
+            return;
+        }
+        if target {
+            self.workspaces[workspace].tiling.remove(window);
+            self.clients[index].floating = true;
+        } else {
+            self.clients[index].floating = false;
+            let anchor = self.tiled_anchor(workspace, Some(window));
+            self.workspaces[workspace].tiling.insert(window, anchor);
+        }
+        self.arrange_current();
+        self.focus_window(window);
+        self.x11.flush();
+    }
+
+    /// A tiled window on `workspace` to open the next one beside. It may be an
+    /// inactive tab: un-floating a window next to the tabbed container's last
+    /// window should join that container, not pop out beside it.
+    fn tiled_anchor(&self, workspace: usize, exclude: Option<Window>) -> Option<Window> {
+        self.clients
+            .iter()
+            .filter(|client| {
+                client.workspace == workspace
+                    && !client.hidden
+                    && client.tiles()
+                    && Some(client.window) != exclude
+                    && self.workspaces[workspace].tiling.contains(client.window)
+            })
+            .max_by_key(|client| client.stack)
+            .map(|client| client.window)
+    }
+
+    /// Toggle focus between the floating and the tiled windows.
+    fn focus_mode_toggle(&mut self) {
+        let Some(current) = self
+            .focus
+            .and_then(|window| self.clients.iter().find(|client| client.window == window))
+        else {
+            return;
+        };
+        let floating = is_floating(current);
+        let target = self
+            .clients
+            .iter()
+            .filter(|client| {
+                client.workspace == self.current_workspace
+                    && !client.hidden
+                    && !client.tab_hidden
+                    && client.kind != Kind::Dock
+                    && client.kind != Kind::Desktop
+            })
+            .filter(|client| is_floating(client) != floating)
+            .max_by_key(|client| client.stack)
+            .map(|client| client.window);
+        if let Some(window) = target {
+            self.focus_window(window);
+        }
+    }
+
+    /// Move the focused window to another workspace, focus staying here.
+    fn move_to_workspace(&mut self, index: usize) {
+        let Some(window) = self.focus else { return };
+        if index >= self.workspaces.len() || index == self.current_workspace {
+            return;
+        }
+        let Some(client_index) = self.clients.iter().position(|c| c.window == window) else {
+            return;
+        };
+        if self.clients[client_index].kind == Kind::Dock {
+            return;
+        }
+        let source = self.current_workspace;
+        let tileable =
+            self.clients[client_index].can_tile() && !self.clients[client_index].floating;
+        if tileable {
+            self.workspaces[source].tiling.remove(window);
+        }
+        self.clients[client_index].workspace = index;
+        // It leaves the workspace it was on: unmap the window rather than wait
+        // for a workspace switch to do it.
+        self.clients[client_index].hidden = true;
+        self.clients[client_index].tab_hidden = false;
+        let outer = self.clients[client_index].outer();
+        let _ = self.x11.conn.unmap_window(outer);
+        let client = &self.clients[client_index];
+        let _ = self.set_wm_state(client, 3);
+        if tileable {
+            // Appended at the end of the target workspace's tree, the way i3
+            // attaches a moved container to the workspace.
+            self.workspaces[index].tiling.insert(window, None);
+        }
+        self.write_net_wm_state(client_index);
+        self.focus = None;
+        self.arrange_current();
+        self.focus_next();
+        self.update_client_list();
+        self.refresh_dock();
+        self.x11.flush();
+    }
+
+    /// Park the focused window on the scratchpad.
+    fn move_to_scratchpad(&mut self) {
+        let Some(window) = self.focus else { return };
+        let Some(index) = self.clients.iter().position(|c| c.window == window) else {
+            return;
+        };
+        if self.clients[index].kind == Kind::Dock {
+            return;
+        }
+        let workspace = self.clients[index].workspace;
+        self.workspaces[workspace].tiling.remove(window);
+        self.clients[index].floating = true;
+        if !self.scratchpad.contains(&window) {
+            self.scratchpad.push(window);
+        }
+        self.set_visibility(index, true);
+        if self.focus == Some(window) {
+            self.focus = None;
+            self.focus_next();
+        }
+        self.arrange_current();
+        self.update_client_list();
+        self.refresh_dock();
+        self.x11.flush();
+    }
+
+    /// Show the first parked scratchpad window floating and centred, or hide it
+    /// again when it is already showing, as i3's `scratchpad show` toggles.
+    fn scratchpad_show(&mut self) {
+        let showing = self.scratchpad.iter().copied().find(|window| {
+            self.clients
+                .iter()
+                .any(|client| client.window == *window && !client.hidden)
+        });
+        if let Some(window) = showing {
+            if let Some(index) = self.clients.iter().position(|c| c.window == window) {
+                self.set_visibility(index, true);
+            }
+            if self.focus == Some(window) {
+                self.focus = None;
+                self.focus_next();
+            }
+            self.arrange_current();
+            self.x11.flush();
+            return;
+        }
+        let Some(window) = self
+            .scratchpad
+            .iter()
+            .copied()
+            .find(|window| self.clients.iter().any(|client| client.window == *window))
+        else {
+            return;
+        };
+        let Some(index) = self.clients.iter().position(|c| c.window == window) else {
+            return;
+        };
+        self.clients[index].workspace = self.current_workspace;
+        self.clients[index].floating = true;
+        self.clients[index].tab_hidden = false;
+        let outer = self.clients[index].outer();
+        self.set_visibility(index, false);
+        let _ = self.x11.conn.map_window(outer);
+        self.center_client(index);
+        self.placement_dirty.insert(window);
+        self.focus_window(window);
+        self.arrange_current();
+        self.x11.flush();
+    }
+
     fn handle_button_press(&mut self, event: x11rb::protocol::xproto::ButtonPressEvent) {
+        // A click on a tab strip switches the visible tab of its container.
+        if event.detail == 1
+            && let Some(index) = self
+                .tab_bars
+                .iter()
+                .position(|bar| bar.contains(event.event))
+        {
+            if let Some(window) =
+                self.tab_bars[index].click(i32::from(event.event_x), i32::from(event.event_y))
+            {
+                self.focus_window(window);
+            }
+            self.x11.flush();
+            return;
+        }
+
         // Modifier + right button is grabbed on the root, so it arrives here
         // even when the press landed on a client's child window. Resize from
         // the corner nearest the pointer.
@@ -4222,6 +5098,24 @@ impl Wm {
         }
     }
 
+    /// Finish a pointer drag: focus the window again, and if it is tiled put
+    /// it back in its slot - a tiled window has no free geometry to keep.
+    fn finish_drag(&mut self, window: Window) {
+        self.focus_window(window);
+        let Some(client) = self.clients.iter().find(|client| client.window == window) else {
+            return;
+        };
+        let workspace = client.workspace;
+        let tiled = client.tiles()
+            && self
+                .workspaces
+                .get(workspace)
+                .is_some_and(|workspace| workspace.mode == LayoutMode::Tiling);
+        if tiled {
+            self.arrange_current();
+        }
+    }
+
     /// Take the pointer grab and begin a move or resize.
     fn start_drag(
         &mut self,
@@ -4503,7 +5397,7 @@ impl Wm {
             let drag = self.drag.take().expect("drag exists");
             self.last_drag_redraw = None;
             let _ = self.x11.conn.ungrab_pointer(x11rb::CURRENT_TIME);
-            self.focus_window(drag.window);
+            self.finish_drag(drag.window);
             self.x11.flush();
             return;
         }
@@ -4595,8 +5489,40 @@ impl Wm {
                 .position(|client| client.window == event.window)
             {
                 let refreshed = Client::new(&self.x11, event.window);
+                let kind_changed = self.clients[index].kind != refreshed.kind;
+                let title_changed = self.clients[index].title != refreshed.title;
                 self.clients[index].title = refreshed.title;
                 self.clients[index].kind = refreshed.kind;
+                if kind_changed {
+                    // A window that stopped being an ordinary toplevel (for
+                    // example a dialog flag appeared) leaves the tiling tree and
+                    // floats; one that became ordinary can tile again.
+                    let window = self.clients[index].window;
+                    let workspace = self.clients[index].workspace;
+                    let can_tile = self.clients[index].can_tile();
+                    let floating = self.clients[index].floating || !can_tile;
+                    let in_tree = self.workspaces[workspace].tiling.contains(window);
+                    if !floating && !in_tree {
+                        let anchor = self.tiled_anchor(workspace, Some(window));
+                        self.workspaces[workspace].tiling.insert(window, anchor);
+                        self.arrange_pending = true;
+                    } else if floating && in_tree {
+                        self.workspaces[workspace].tiling.remove(window);
+                        self.arrange_pending = true;
+                    }
+                    self.clients[index].floating = floating;
+                }
+                if title_changed
+                    && !kind_changed
+                    && self.workspaces[self.clients[index].workspace]
+                        .tiling
+                        .contains(event.window)
+                    && self.workspaces[self.clients[index].workspace].mode == LayoutMode::Tiling
+                {
+                    // A tab shows the window's title, so a title change has to
+                    // reach the strip as well as the decoration.
+                    self.arrange_current();
+                }
                 self.redraw_decoration(event.window);
             }
         } else if event.atom == atoms.net_wm_strut_partial || event.atom == atoms.net_wm_strut {
@@ -4752,6 +5678,10 @@ impl Wm {
         // edge keys describe the old theme.
         for client in &mut self.clients {
             client.decor = crate::client::DecorCache::default();
+        }
+
+        for mut bar in std::mem::take(&mut self.tab_bars) {
+            bar.close(&self.x11);
         }
 
         self.grab_keys()?;
@@ -4988,42 +5918,177 @@ fn touch_centroid(points: &std::collections::HashMap<(u16, u32), (f64, f64)>) ->
     (x / count, y / count)
 }
 
+/// Parse an action string. A binding may list several actions separated by
+/// commas, the way i3 writes `floating toggle, resize set 708 385, move
+/// position center`; they run in order.
+///
+/// A `spawn:` command takes the rest of the string, commas and all, so a shell
+/// line is never cut in half.
+fn parse_actions(text: &str) -> Vec<Action> {
+    let mut actions = Vec::new();
+    let mut rest = text.trim();
+    while !rest.is_empty() {
+        if let Some(command) = rest.strip_prefix("spawn:") {
+            actions.push(Action::Spawn(command.trim().to_string()));
+            break;
+        }
+        let (piece, tail) = match rest.split_once(',') {
+            Some((piece, tail)) => (piece, tail),
+            None => (rest, ""),
+        };
+        if let Some(action) = parse_action(piece.trim()) {
+            actions.push(action);
+        } else {
+            tracing::warn!(action = piece.trim(), "action not understood, ignoring");
+        }
+        rest = tail.trim();
+    }
+    actions
+}
+
 fn parse_action(text: &str) -> Option<Action> {
     let text = text.trim();
 
     if let Some(command) = text.strip_prefix("spawn:") {
         return Some(Action::Spawn(command.to_string()));
     }
-    if let Some(index) = text.strip_prefix("workspace:") {
+    if let Some(rest) = text.strip_prefix("workspace:") {
         // The bar and the config write workspaces 1..N; the internal index is
         // 0-based. Without the subtraction `super+1` selected the second one.
-        return index
+        return rest
             .parse::<usize>()
             .ok()
             .and_then(|index| index.checked_sub(1))
             .map(Action::Workspace);
     }
-    if let Some(direction) = text.strip_prefix("focus:") {
-        return parse_direction(direction).map(Action::FocusDir);
+    if let Some(rest) = text.strip_prefix("move:") {
+        if let Some(index) = rest.strip_prefix("workspace:") {
+            return index
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| index.checked_sub(1))
+                .map(Action::MoveToWorkspace);
+        }
+        if rest.trim() == "center" {
+            return Some(Action::MoveCenter);
+        }
+        let mut parts = rest.split_whitespace();
+        let direction = parse_direction(parts.next()?)?;
+        let amount = parts
+            .next()
+            .filter(|part| *part != "px")
+            .and_then(|part| part.parse::<i32>().ok())
+            .map(|px| px.max(1));
+        return Some(Action::MoveDir { direction, amount });
     }
-    if let Some(direction) = text.strip_prefix("move:") {
-        return parse_direction(direction).map(Action::MoveDir);
+    if let Some(rest) = text.strip_prefix("focus:") {
+        if rest.trim() == "mode" || rest.trim() == "mode_toggle" {
+            return Some(Action::FocusMode);
+        }
+        return parse_direction(rest).map(Action::FocusDir);
     }
-    if let Some(direction) = text.strip_prefix("resize:") {
-        return parse_direction(direction).map(Action::ResizeDir);
+    if let Some(rest) = text.strip_prefix("resize:") {
+        let rest = rest.trim();
+        return match rest {
+            "grow-width" => Some(Action::ResizeDir(ResizeDir::GrowWidth)),
+            "shrink-width" => Some(Action::ResizeDir(ResizeDir::ShrinkWidth)),
+            "grow-height" => Some(Action::ResizeDir(ResizeDir::GrowHeight)),
+            "shrink-height" => Some(Action::ResizeDir(ResizeDir::ShrinkHeight)),
+            _ if rest.starts_with("set ") => parse_resize_set(&rest[4..]),
+            // The original maverick names mapped onto the same operations.
+            _ => parse_direction(rest).map(|direction| {
+                Action::ResizeDir(match direction {
+                    Direction::Left => ResizeDir::ShrinkWidth,
+                    Direction::Right => ResizeDir::GrowWidth,
+                    Direction::Up => ResizeDir::ShrinkHeight,
+                    Direction::Down => ResizeDir::GrowHeight,
+                })
+            }),
+        };
+    }
+    if let Some(rest) = text.strip_prefix("split:") {
+        return match rest.trim() {
+            "toggle" => Some(Action::Split(None)),
+            other => LayoutKind::from_name(other)
+                .filter(|kind| kind.is_split())
+                .map(|kind| Action::Split(Some(kind))),
+        };
+    }
+    if let Some(rest) = text.strip_prefix("floating:") {
+        return match rest.trim() {
+            "toggle" => Some(Action::Floating(None)),
+            "enable" | "on" => Some(Action::Floating(Some(true))),
+            "disable" | "off" => Some(Action::Floating(Some(false))),
+            _ => None,
+        };
+    }
+    if let Some(rest) = text.strip_prefix("scratchpad:") {
+        return match rest.trim() {
+            "move" => Some(Action::ScratchpadMove),
+            "show" => Some(Action::ScratchpadShow),
+            _ => None,
+        };
+    }
+    if let Some(rest) = text.strip_prefix("layout:") {
+        return match rest.trim() {
+            "toggle" => Some(Action::ToggleLayout),
+            "tiling" => Some(Action::SetLayout(LayoutMode::Tiling)),
+            "stacking" => Some(Action::SetLayout(LayoutMode::Stacking)),
+            "cycle" => Some(Action::CycleLayout(Cycle::Forward)),
+            "reverse" => Some(Action::CycleLayout(Cycle::Reverse)),
+            "splith" => Some(Action::ContainerLayout(LayoutKind::SplitH)),
+            "splitv" => Some(Action::ContainerLayout(LayoutKind::SplitV)),
+            "tabbed" => Some(Action::ContainerLayout(LayoutKind::Tabbed)),
+            "stacked" => Some(Action::ContainerLayout(LayoutKind::Stacked)),
+            _ => None,
+        };
     }
 
     match text {
         "close" | "kill" => Some(Action::Close),
         "launcher" | "run" => Some(Action::Launcher),
-        "layout:toggle" => Some(Action::ToggleLayout),
-        "layout:tiling" => Some(Action::SetLayout(LayoutMode::Tiling)),
-        "layout:stacking" => Some(Action::SetLayout(LayoutMode::Stacking)),
         "fullscreen:toggle" => Some(Action::ToggleFullscreen),
         "reload" => Some(Action::Reload),
         "quit" | "exit" => Some(Action::Quit),
         _ => None,
     }
+}
+
+/// Parse the argument of `resize:set`: `708 385`, `708x385`, or either one
+/// alone with `0` meaning "leave this axis".
+fn parse_resize_set(text: &str) -> Option<Action> {
+    let parts: Vec<&str> = text
+        .split(|ch: char| ch.is_whitespace() || ch == 'x')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let value = |text: &str| -> Option<Option<i32>> {
+        if text == "0" {
+            return Some(None);
+        }
+        let number = text.trim_end_matches("px").parse::<i32>().ok()?;
+        (number > 0).then_some(Some(number))
+    };
+    match parts.as_slice() {
+        [width] => Some(Action::ResizeSet {
+            width: value(width)?,
+            height: None,
+        }),
+        [width, height] => Some(Action::ResizeSet {
+            width: value(width)?,
+            height: value(height)?,
+        }),
+        [width, height, _unit] => Some(Action::ResizeSet {
+            width: value(width)?,
+            height: value(height)?,
+        }),
+        _ => None,
+    }
+}
+
+/// A window that floats rather than taking a slot in the tiling tree: a window
+/// the user floated, or a dialog/transient that never tiles.
+fn is_floating(client: &Client) -> bool {
+    client.floating || !client.can_tile()
 }
 
 fn parse_direction(text: &str) -> Option<Direction> {

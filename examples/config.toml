@@ -5,25 +5,40 @@
 
 [general]
 workspaces = 4
-# "stacking" or "tiling"; each workspace remembers its own mode.
+# "stacking" or "tiling"; each workspace remembers its own mode. Stacking is
+# the default: windows keep the geometry they were given. `super+space` switches
+# a workspace to tiling, where windows fill it in a split tree.
 default_layout = "stacking"
 # Off by default: moving the pointer over a window does not change focus or
 # stacking; a click does.
 focus_follows_mouse = false
 raise_on_focus = true
-inner_gap = 6
-outer_gap = 6
 # The modifier used by the default key bindings.
 mod_key = "super"
 
+# Each layout mode has its own settings, so switching a workspace between them
+# with `layout:toggle` (super+space) keeps the numbers that belong to the mode
+# that is being shown.
+
 [layouts.tiling]
-master_ratio = 0.6
-master_count = 1
-insert_at_master = false
+# Which way a tiling workspace splits: "horizontal" (new windows open to the
+# right), "vertical" (new windows open below), or "auto" (horizontal on a wide
+# output, vertical on a tall one), like i3's default_orientation.
+default_orientation = "auto"
+# Gaps inner / outer: inner_gap sits between adjacent windows and also at the
+# outer edge; outer_gap is added to it. These defaults follow the i3 setup:
+# `gaps inner 12`, `gaps outer 0`.
+inner_gap = 12
+outer_gap = 0
 
 [layouts.stacking]
-cascade_step = 24
-clamp_to_work_area = true
+# Cascade step for windows that do not place themselves; 0 is treated as 1px.
+cascade_step = 0
+# Clamp windows into the work area when they are laid out.
+clamp_to_work_area = false
+# Space kept between a free window and the work-area edge, and the spacing used
+# when a window has no position of its own.
+margin = 6
 
 [bar]
 enabled = true
@@ -188,6 +203,16 @@ scaling_range = "all"     # all, per-wallpaper
 enabled = []
 disabled = []
 
+# Defining any # The default key bindings, modelled on the i3 configuration this tiling
+# follows: hjkl/arrows focus, shift moves the focused container, ctrl resizes
+# it (15% of its split container when tiled, 100 px when floating), r cycles the
+# container layout (splith -> tabbed -> splitv), shift+r the reverse, z toggles
+# the split direction, shift+space floats a window centred at 708x385, and x
+# handles the scratchpad. super+d stays the launcher, super+Return the terminal,
+# and super+space switches a workspace between stacking and tiling, which is
+# still the default layout. The i3 config's `focus mode_toggle` is available as
+# the `focus:mode` action for a config that wants it on a key.
+#
 # Defining any [[keys]] entry replaces the whole default set rather than adding
 # to it, so this block is the complete default table. Delete it entirely to get
 # the same bindings with `general.mod_key` as the modifier.
@@ -204,32 +229,12 @@ keys = "super+q"
 action = "close"
 
 [[keys]]
-keys = "super+l"
+keys = "super+alt+l"
 action = "spawn:maverick-lockscreen"
 
 [[keys]]
-keys = "super+space"
-action = "layout:toggle"
-
-[[keys]]
-keys = "super+1"
-action = "workspace:1"
-
-[[keys]]
-keys = "super+2"
-action = "workspace:2"
-
-[[keys]]
-keys = "super+3"
-action = "workspace:3"
-
-[[keys]]
-keys = "super+4"
-action = "workspace:4"
-
-[[keys]]
-keys = "super+h"
-action = "focus:left"
+keys = "super+alt+r"
+action = "reload"
 
 [[keys]]
 keys = "super+Left"
@@ -240,60 +245,212 @@ keys = "super+Right"
 action = "focus:right"
 
 [[keys]]
-keys = "super+j"
-action = "focus:down"
+keys = "super+Up"
+action = "focus:up"
 
 [[keys]]
 keys = "super+Down"
 action = "focus:down"
 
 [[keys]]
+keys = "super+h"
+action = "focus:left"
+
+[[keys]]
+keys = "super+l"
+action = "focus:right"
+
+[[keys]]
 keys = "super+k"
 action = "focus:up"
 
 [[keys]]
-keys = "super+Up"
-action = "focus:up"
+keys = "super+j"
+action = "focus:down"
+
+[[keys]]
+keys = "super+shift+Left"
+action = "move:left 360"
+
+[[keys]]
+keys = "super+shift+Right"
+action = "move:right 360"
+
+[[keys]]
+keys = "super+shift+Up"
+action = "move:up 245"
+
+[[keys]]
+keys = "super+shift+Down"
+action = "move:down 245"
 
 [[keys]]
 keys = "super+shift+h"
-action = "move:left"
+action = "move:left 360"
 
 [[keys]]
 keys = "super+shift+l"
-action = "move:right"
-
-[[keys]]
-keys = "super+shift+j"
-action = "move:down"
+action = "move:right 360"
 
 [[keys]]
 keys = "super+shift+k"
-action = "move:up"
+action = "move:up 245"
+
+[[keys]]
+keys = "super+shift+j"
+action = "move:down 245"
+
+[[keys]]
+keys = "super+ctrl+Left"
+action = "resize:shrink-width"
+
+[[keys]]
+keys = "super+ctrl+Right"
+action = "resize:grow-width"
+
+[[keys]]
+keys = "super+ctrl+Up"
+action = "resize:grow-height"
+
+[[keys]]
+keys = "super+ctrl+Down"
+action = "resize:shrink-height"
 
 [[keys]]
 keys = "super+ctrl+h"
-action = "resize:left"
+action = "resize:shrink-width"
 
 [[keys]]
 keys = "super+ctrl+l"
-action = "resize:right"
-
-[[keys]]
-keys = "super+ctrl+j"
-action = "resize:down"
+action = "resize:grow-width"
 
 [[keys]]
 keys = "super+ctrl+k"
-action = "resize:up"
+action = "resize:grow-height"
+
+[[keys]]
+keys = "super+ctrl+j"
+action = "resize:shrink-height"
+
+[[keys]]
+keys = "super+r"
+action = "layout:cycle"
+
+[[keys]]
+keys = "super+shift+r"
+action = "layout:reverse"
+
+[[keys]]
+keys = "super+z"
+action = "split:toggle"
+
+[[keys]]
+keys = "super+shift+f"
+action = "fullscreen:toggle"
 
 [[keys]]
 keys = "super+f"
 action = "fullscreen:toggle"
 
 [[keys]]
-keys = "super+r"
-action = "reload"
+keys = "super+shift+space"
+action = "floating:toggle, resize:set 708 385, move:center"
+
+[[keys]]
+keys = "super+alt+space"
+action = "floating:toggle"
+
+[[keys]]
+keys = "super+space"
+action = "layout:toggle"
+
+[[keys]]
+keys = "super+shift+x"
+action = "scratchpad:move"
+
+[[keys]]
+keys = "super+x"
+action = "scratchpad:show"
+
+[[keys]]
+keys = "super+1"
+action = "workspace:1"
+
+[[keys]]
+keys = "super+shift+1"
+action = "move:workspace:1"
+
+[[keys]]
+keys = "super+2"
+action = "workspace:2"
+
+[[keys]]
+keys = "super+shift+2"
+action = "move:workspace:2"
+
+[[keys]]
+keys = "super+3"
+action = "workspace:3"
+
+[[keys]]
+keys = "super+shift+3"
+action = "move:workspace:3"
+
+[[keys]]
+keys = "super+4"
+action = "workspace:4"
+
+[[keys]]
+keys = "super+shift+4"
+action = "move:workspace:4"
+
+[[keys]]
+keys = "super+5"
+action = "workspace:5"
+
+[[keys]]
+keys = "super+shift+5"
+action = "move:workspace:5"
+
+[[keys]]
+keys = "super+6"
+action = "workspace:6"
+
+[[keys]]
+keys = "super+shift+6"
+action = "move:workspace:6"
+
+[[keys]]
+keys = "super+7"
+action = "workspace:7"
+
+[[keys]]
+keys = "super+shift+7"
+action = "move:workspace:7"
+
+[[keys]]
+keys = "super+8"
+action = "workspace:8"
+
+[[keys]]
+keys = "super+shift+8"
+action = "move:workspace:8"
+
+[[keys]]
+keys = "super+9"
+action = "workspace:9"
+
+[[keys]]
+keys = "super+shift+9"
+action = "move:workspace:9"
+
+[[keys]]
+keys = "super+0"
+action = "workspace:10"
+
+[[keys]]
+keys = "super+shift+0"
+action = "move:workspace:10"
 
 # Per-output DPI. The default follows resolution with 1920x1080 as 96 DPI
 # (1x); 3840x2160 is 192 DPI (2x). Set scale to a number for a fixed value,

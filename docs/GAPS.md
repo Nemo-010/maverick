@@ -109,11 +109,32 @@ are correct for what tray icons do.
 
 ## Window behaviour
 
-### Snap and window rules
+### Tiling: what i3 has that maverick does not
 
-Listed as `planned` in `plugins.rs`. Neither exists: there is no edge-drag
-tiling and no rule engine for "float this class" or "put that one on workspace
-2". `super` + right-drag resizes, which is not the same thing.
+Tiling is an i3-style split tree with splith/splitv/tabbed/stacked containers,
+focus/move/resize keys, floating toggle, scratchpad, layout cycling and split
+toggling. Still missing compared with i3:
+
+- **Window rules.** There is no `for_window` equivalent, so "float this class",
+  "open that one on workspace 2" or "start this one in tabbed" is not possible
+  from the config. Dialogs and transients float automatically; an ordinary
+  window has to be floated with the key.
+- **Dragging tiled windows.** Dragging a tiled window's title bar moves the
+  frame freely and the next layout pass snaps it back; i3's tiling drag swaps or
+  re-inserts containers with drop indicators.
+- **Focus parent/child.** Focus is always on a window; `focus parent` to open
+  the next window beside a whole branch is not implemented.
+- **Marks, scratchpad criteria, named workspaces and moving a workspace between
+  outputs** are not implemented. Workspaces are numbered 1..N, fixed at startup.
+- **Multiple outputs.** The tiling work area is the output at (0,0) (else the
+  primary), so tiling lives on one output; workspaces are not pinned to outputs
+  the way i3's output assignments are.
+- **Smart gaps and per-workspace gaps.** `inner_gap` and `outer_gap` are global;
+  there is no `smart_gaps` and no per-side outer gap.
+- **Tabbed title strip theme.** The strip follows the title paint and
+  `[metrics.tab]`; it has no separate paint entries of its own.
+- **Currently `super+right-drag` resizes a window** from its nearest corner, the
+  same as before; in tiling mode that resize is overwritten by the next layout.
 
 ### A framed client cannot move its own frame
 
